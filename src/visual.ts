@@ -19,6 +19,8 @@ import ISelectionId = powerbi.visuals.ISelectionId;
 import ISelectionManager = powerbi.extensibility.ISelectionManager;
 
 const SINGLE_VALUE_ROLES = ["dnTA", "dnTAKVerblijfsruimte", "dnTAKVerblijfsgebied"] as const;
+const DATA_UPDATE_FLAG = 1 << 1;
+const DATA_CREATE_OPERATION = 0;
 const GRAPH_FREQUENCIES = [12.5, 16, 20, 25, 31.5, 40, 50, 63, 80, 100, 125, 160, 200, 250, 315, 400, 500, 630, 800, 1000, 1250, 1600, 2000, 2500, 3150, 4000, 5000, 6300, 8000, 10000, 12500, 16000, 20000];
 const FORMATTING_LABEL_KEYS: Record<string, string> = {
     "Algemeen": "Format_General",
@@ -26,8 +28,15 @@ const FORMATTING_LABEL_KEYS: Record<string, string> = {
     "Tabellen - Titel": "Format_TablesTitle",
     "Tabellen - Spacing": "Format_TablesSpacing",
     "Spacing": "Format_Spacing",
+    "Venster": "Format_Window",
+    "Breedte venster (px, 0 = automatisch)": "Format_ReportWindowWidth",
+    "Hoogte venster (px, 0 = automatisch)": "Format_ReportWindowHeight",
+    "Kop eerste kolom": "Format_ReportFirstColumnHeader",
     "Lijnen": "Format_Lines",
-    "Vensterlijnen": "Format_WindowLines",
+    "Vensterranden": "Format_WindowLines",
+    "Randen tonen": "Format_WindowBorderVisible",
+    "Randkleur": "Format_WindowBorderColor",
+    "Randdikte (px)": "Format_WindowBorderWidth",
     "Tekst": "Format_Text",
     "Bovenvenster - Kolommen": "Format_TopPanelColumns",
     "Bovenvenster - Lijnen": "Format_TopPanelLines",
@@ -52,6 +61,15 @@ const FORMATTING_LABEL_KEYS: Record<string, string> = {
     "Achtergrond": "Format_Background",
     "Achtergrondkleur": "Format_BackgroundColor",
     "Decimalen": "Format_Decimals",
+    "Verbergen als alles false is": "Format_HideWhenAllFalse",
+    "Draaihoek kolomkop (graden)": "Format_HeaderAngle",
+    "Terugloop kolomkop": "Format_HeaderWrap",
+    "Maximale regelbreedte kolomkop (px)": "Format_HeaderWrapWidth",
+    "Verticale uitlijning kolomkop": "Format_HeaderVerticalAlignment",
+    "Automatisch": "Format_Automatic",
+    "Boven": "Format_Top",
+    "Midden": "Format_Middle",
+    "Onder": "Format_Bottom",
     "Doorzichtigheid (%)": "Format_Transparency",
     "Tabel": "Format_Table",
     "Tabellen": "Format_Tables",
@@ -72,18 +90,6 @@ const FORMATTING_LABEL_KEYS: Record<string, string> = {
     "Dikte lijnen tussen resultaatrijen (px)": "Format_ResultRowLineWidth",
     "Kleur verticale lijnen": "Format_VerticalLineColor",
     "Dikte verticale lijnen (px)": "Format_VerticalLineWidth",
-    "Rapporttabel lijn tonen": "Format_ReportLineVisible",
-    "Rapporttabel kleur": "Format_ReportLineColor",
-    "Rapporttabel dikte (px)": "Format_ReportLineWidth",
-    "Grafiek lijn tonen": "Format_GraphLineVisible",
-    "Grafiek kleur": "Format_GraphLineColor",
-    "Grafiek dikte (px)": "Format_GraphLineWidth",
-    "Resultatentabel lijn tonen": "Format_ResultTableLineVisible",
-    "Resultatentabel kleur": "Format_ResultTableLineColor",
-    "Resultatentabel dikte (px)": "Format_ResultTableLineWidth",
-    "Zijpaneel lijn tonen": "Format_SidePanelLineVisible",
-    "Zijpaneel kleur": "Format_SidePanelLineColor",
-    "Zijpaneel dikte (px)": "Format_SidePanelLineWidth",
     "Frequentie": "Format_Frequency",
     "Frequenties": "Format_Frequencies",
     "Meting": "Format_Measurement",
@@ -205,7 +211,8 @@ interface RowDefinition {
 
 interface MetingView {
     metingKey: string;
-    selectionId: ISelectionId;
+    sourceIndex: number;
+    selectionId?: ISelectionId;
     labelParts: { header: string; text: string; swatchColorHex: string | null }[];
     singleValues: Map<string, string>;
     measurementDetails: Map<number, string>;
@@ -237,10 +244,11 @@ interface RenderCycle {
 }
 
 export class Visual implements IVisual {
-    private static readonly VisualVersion = "1.0.1.189";
+    private static readonly VisualVersion = "1.0.1.207";
     private static readonly DntVisibilityStorageKey = "resultatenluchtgeluid.dntVisibility";
     private static readonly ExtraTableBottomMargin = 2;
     private static readonly PaneGap = 10;
+    private static readonly MeasurementsPerPage = 4;
 
     private host: IVisualHost;
     private selectionManager: ISelectionManager;
@@ -280,6 +288,18 @@ export class Visual implements IVisual {
     private graphFrequencyStart: number = 50;
     private graphFrequencyEnd: number = 5000;
     private renderCycle: RenderCycle | null = null;
+    private reportGraphResizeObserver: ResizeObserver | null = null;
+    private measurementPageIndex: number = 0;
+    private measurementPageOffset: number = 0;
+    private measurementDetailBooleanColumnsWithTrue: Set<number> = new Set<number>();
+    private topBooleanColumnsWithTrue: Set<number> = new Set<number>();
+    private segmentLoadPending: boolean = false;
+    private segmentLoadLimitReached: boolean = false;
+    private lastSegmentRequestTable: DataViewTable | undefined;
+    private suppressDataUpdateHandling: boolean = false;
+    private cachedMetingTable: DataViewTable | undefined;
+    private cachedMetingViews: MetingView[] | undefined;
+    private cachedMetingConflict: string | null = null;
 
     constructor(options: VisualConstructorOptions) {
         this.host = options.host;
@@ -349,6 +369,32 @@ export class Visual implements IVisual {
         if (this.renderCycle && !this.renderCycle.completed) {
             this.failRender(this.renderCycle, new Error("Rendering superseded by a newer update."));
         }
+        const isInternalRerender = this.suppressDataUpdateHandling;
+        this.suppressDataUpdateHandling = false;
+        if (!isInternalRerender && (options.type & DATA_UPDATE_FLAG) !== 0) {
+            if (options.operationKind === DATA_CREATE_OPERATION) {
+                this.measurementPageIndex = 0;
+                this.lastSegmentRequestTable = undefined;
+                this.cachedMetingTable = undefined;
+                this.cachedMetingViews = undefined;
+            }
+            const dataView = options.dataViews?.[0];
+            const table = dataView?.table;
+            if (table && table !== this.cachedMetingTable) {
+                this.cachedMetingTable = undefined;
+                this.cachedMetingViews = undefined;
+                this.cachedMetingConflict = null;
+            }
+            if (!dataView?.metadata?.segment) {
+                this.segmentLoadPending = false;
+                this.segmentLoadLimitReached = false;
+                this.lastSegmentRequestTable = undefined;
+            } else if (table && table !== this.lastSegmentRequestTable) {
+                this.lastSegmentRequestTable = table;
+                this.segmentLoadPending = this.host.fetchMoreData(true);
+                this.segmentLoadLimitReached = !this.segmentLoadPending;
+            }
+        }
         const cycle: RenderCycle = { options, frames: new Set(), synchronous: true, completed: false };
         this.renderCycle = cycle;
         this.host.eventService.renderingStarted(options);
@@ -410,17 +456,22 @@ export class Visual implements IVisual {
             this.failRender(this.renderCycle, new Error("Visual destroyed during rendering."));
         }
         this.renderCycle = null;
+        this.reportGraphResizeObserver?.disconnect();
+        this.reportGraphResizeObserver = null;
         this.detachSettingsOutsideClickHandler();
         this.container.remove();
     }
 
     private render(options: VisualUpdateOptions): void {
+        this.reportGraphResizeObserver?.disconnect();
+        this.reportGraphResizeObserver = null;
         this.detachSettingsOutsideClickHandler();
         this.locale = this.host.locale || "en-US";
         this.applyAccessibilityTheme();
         this.lastUpdateOptions = options;
         this.viewportHeight = options.viewport.height;
         this.viewportWidth = options.viewport.width;
+        this.container.classList.toggle("rlg-small-viewport", this.viewportWidth < 600 || this.viewportHeight < 400);
         this.paneHeights.delete("graph");
         this.measurementDetailColumns = [];
         this.measurementDescriptionSource = undefined;
@@ -430,15 +481,21 @@ export class Visual implements IVisual {
             VisualFormattingSettingsModel,
             dataView
         );
-        this.formattingSettings.topWindowColumnsCard.detailColumnNames = (dataView?.table?.columns || [])
-            .filter((column) => Boolean(column.roles?.topDetails))
-            .map((column) => column.displayName);
-        const extraDataColumnNames = [
-            ...(dataView?.table?.columns || []).filter((column) => Boolean(column.roles?.topDetails)),
+        const topDetailColumns = (dataView?.table?.columns || []).filter((column) => Boolean(column.roles?.topDetails));
+        this.formattingSettings.topWindowColumnsCard.detailColumnNames = topDetailColumns.map((column) => column.displayName);
+        this.formattingSettings.topWindowColumnsCard.booleanDetailColumnIndexes = new Set(
+            topDetailColumns.flatMap((column, index) => column.type?.bool ? [index] : [])
+        );
+        const extraDataColumns = [
+            ...topDetailColumns,
             ...(dataView?.table?.columns || []).filter((column) => Boolean(column.roles?.measurementDetails))
-        ].map((column) => column.displayName);
+        ];
+        const extraDataColumnNames = extraDataColumns.map((column) => column.displayName);
         this.formattingSettings.extraDataHeadersCard.columnNames = extraDataColumnNames;
         this.formattingSettings.extraDataValuesCard.columnNames = extraDataColumnNames;
+        this.formattingSettings.extraDataValuesCard.booleanColumnIndexes = new Set(
+            extraDataColumns.flatMap((column, index) => column.type?.bool ? [index] : [])
+        );
         this.formattingSettings.extraDataHeadersCard.onPreProcess();
         this.formattingSettings.extraDataValuesCard.onPreProcess();
         const dataColumns = dataView?.table?.columns || [];
@@ -476,6 +533,11 @@ export class Visual implements IVisual {
 
         const contentNode = document.createElement("div");
         contentNode.className = "rlg-content";
+        if (this.container.classList.contains("rlg-small-viewport")) {
+            contentNode.tabIndex = 0;
+            contentNode.setAttribute("role", "region");
+            contentNode.setAttribute("aria-label", this.localize("UI_ScrollVisual"));
+        }
         this.previousResizablePane = null;
         workspaceNode.appendChild(contentNode);
         if (this.showGraphSettingsPanel) {
@@ -522,12 +584,6 @@ export class Visual implements IVisual {
         );
         this.formattingSettings.tableColumnsCard.onPreProcess();
 
-        const rows = this.parseRows(table, roleIndexes);
-        if (rows.length === 0) {
-            this.renderEmpty(this.localize("UI_NoValidRows"), contentNode);
-            return;
-        }
-
         const rowDefinitions: RowDefinition[] = [];
         if (roleIndexes.dnT >= 0) {
             rowDefinitions.push({
@@ -544,13 +600,22 @@ export class Visual implements IVisual {
             });
         }
 
-        const metingResult = this.buildMetingViews(table, rows, rowDefinitions, labelColumnDefs, roleIndexes.meting);
+        let metingResult: { views: MetingView[]; conflictError: string | null };
+        if (table === this.cachedMetingTable && this.cachedMetingViews) {
+            metingResult = { views: this.cachedMetingViews, conflictError: this.cachedMetingConflict };
+        } else {
+            const rows = this.parseRows(table, roleIndexes);
+            metingResult = this.buildMetingViews(table, rows, rowDefinitions, labelColumnDefs, roleIndexes.meting);
+            this.cachedMetingTable = table;
+            this.cachedMetingViews = metingResult.views;
+            this.cachedMetingConflict = metingResult.conflictError;
+        }
         if (metingResult.conflictError) {
             this.renderEmpty(`${this.localize("UI_InconsistentMeasurements")}: ${metingResult.conflictError}`, contentNode);
             return;
         }
 
-        const metingViews = metingResult.views;
+        const metingViews = metingResult.views.slice();
         if (this.sortLabelIndex !== null) {
             const sortIndex = this.sortLabelIndex;
             const direction = this.sortAscending ? 1 : -1;
@@ -562,7 +627,25 @@ export class Visual implements IVisual {
             return;
         }
 
+        const pageCount = Math.ceil(metingViews.length / Visual.MeasurementsPerPage);
+        this.measurementPageIndex = Math.max(0, Math.min(this.measurementPageIndex, pageCount - 1));
+        this.measurementPageOffset = this.measurementPageIndex * Visual.MeasurementsPerPage;
+        const pageViews = metingViews.slice(
+            this.measurementPageOffset,
+            this.measurementPageOffset + Visual.MeasurementsPerPage
+        );
         const allMeasurementDetailIndexes = [...roleIndexes.topDetails, ...roleIndexes.measurementDetails];
+        this.measurementDetailBooleanColumnsWithTrue = new Set(
+            allMeasurementDetailIndexes
+                .filter((colIndex) => metingViews.some((view) =>
+                    view.measurementDetails.get(colIndex) === "true" || view.topDetails.get(colIndex) === "true"
+                ))
+        );
+        this.topBooleanColumnsWithTrue = new Set(
+            roleIndexes.topDetails
+                .filter((colIndex) => metingViews.some((view) => view.topDetails.get(colIndex) === "true"))
+        );
+
         const descriptionColumnIndex = labelColumnDefs[0]?.colIndex ?? roleIndexes.meting[0];
         this.measurementDescriptionSource = table.columns[descriptionColumnIndex];
         this.measurementDetailColumns = allMeasurementDetailIndexes.map((colIndex) => ({
@@ -570,7 +653,7 @@ export class Visual implements IVisual {
             label: table.columns[colIndex].displayName,
             source: table.columns[colIndex]
         }));
-        this.measurementDetailRows = metingViews.map((view) => ({
+        this.measurementDetailRows = pageViews.map((view) => ({
             metingKey: view.metingKey,
             description: view.labelParts[0]?.text || view.metingKey,
             values: new Map([...view.measurementDetails, ...view.topDetails])
@@ -584,6 +667,8 @@ export class Visual implements IVisual {
             this.appendHtmlRichText(titleNode, titleText);
             contentNode.appendChild(titleNode);
         }
+        this.appendDataLoadStatus(contentNode, table.rows.length);
+        this.appendMeasurementPager(contentNode, metingViews.length);
 
         const dnTIndex = rowDefinitions.findIndex((rowDefinition) => rowDefinition.role === "dnT");
         const singleValueColumns: SingleValueColumnDef[] = [];
@@ -599,8 +684,8 @@ export class Visual implements IVisual {
         this.appendResizablePane(
             contentNode,
             "graph",
-            this.renderGraphPaneWithSettings(metingViews, rowDefinitions[dnTIndex]),
-            this.getAvailableGraphPlotHeight(metingViews.length)
+            this.renderGraphPaneWithSettings(pageViews, rowDefinitions[dnTIndex]),
+            this.getAvailableGraphPlotHeight(pageViews.length)
         );
         if (this.showDnTOverview) {
             if (dnTIndex >= 0) {
@@ -609,13 +694,13 @@ export class Visual implements IVisual {
                         contentNode,
                         "table",
                         this.renderDnTOverviewCard(
-                            metingViews,
+                            pageViews,
                             rowDefinitions,
                             dnTIndex,
                             labelColumnDefs,
                             singleValueColumns
                         ),
-                        this.getDefaultTableHeight(metingViews.length)
+                        this.getDefaultTableHeight(pageViews.length)
                     );
                 } catch (error) {
                     const errorHint = document.createElement("div");
@@ -646,6 +731,84 @@ export class Visual implements IVisual {
         const rowRect = contentRow.getBoundingClientRect();
         topPanel.style.marginLeft = `${Math.max(0, rowRect.left - workspaceRect.left)}px`;
         topPanel.style.width = `${rowRect.width}px`;
+    }
+
+    private appendDataLoadStatus(content: HTMLElement, loadedRowCount: number): void {
+        if (!this.segmentLoadPending && !this.segmentLoadLimitReached) {
+            return;
+        }
+        const status = document.createElement("div");
+        status.className = this.segmentLoadLimitReached
+            ? "rlg-data-load-status rlg-data-load-limit"
+            : "rlg-data-load-status";
+        status.setAttribute("role", this.segmentLoadLimitReached ? "alert" : "status");
+        status.setAttribute("aria-live", "polite");
+        status.textContent = this.localize(
+            this.segmentLoadLimitReached ? "UI_DataLimitReached" : "UI_LoadingMoreData"
+        ).replace("{0}", loadedRowCount.toLocaleString(this.locale));
+        content.appendChild(status);
+    }
+
+    private appendMeasurementPager(content: HTMLElement, measurementCount: number): void {
+        const pageCount = Math.ceil(measurementCount / Visual.MeasurementsPerPage);
+        if (pageCount <= 1) {
+            return;
+        }
+
+        const firstMeasurement = this.measurementPageOffset + 1;
+        const lastMeasurement = Math.min(
+            measurementCount,
+            this.measurementPageOffset + Visual.MeasurementsPerPage
+        );
+        const pager = document.createElement("nav");
+        pager.className = "rlg-measurement-pager";
+        pager.setAttribute("aria-label", this.localize("UI_MeasurementPages"));
+
+        const previousButton = document.createElement("button");
+        previousButton.type = "button";
+        previousButton.textContent = this.localize("UI_PreviousPage");
+        previousButton.disabled = this.measurementPageIndex === 0;
+        previousButton.addEventListener("click", () => this.goToMeasurementPage(this.measurementPageIndex - 1, pageCount));
+        pager.appendChild(previousButton);
+
+        const range = document.createElement("span");
+        range.textContent = this.localize("UI_MeasurementsRange")
+            .replace("{0}", firstMeasurement.toLocaleString(this.locale))
+            .replace("{1}", lastMeasurement.toLocaleString(this.locale))
+            .replace("{2}", measurementCount.toLocaleString(this.locale));
+        pager.appendChild(range);
+
+        const pageLabel = document.createElement("label");
+        pageLabel.textContent = this.localize("UI_GoToPage");
+        const pageInput = document.createElement("input");
+        pageInput.type = "number";
+        pageInput.min = "1";
+        pageInput.max = String(pageCount);
+        pageInput.step = "1";
+        pageInput.value = String(this.measurementPageIndex + 1);
+        pageInput.setAttribute("aria-label", pageLabel.textContent);
+        pageInput.addEventListener("change", () => {
+            const requestedPage = Number(pageInput.value);
+            if (Number.isInteger(requestedPage)) {
+                this.goToMeasurementPage(requestedPage - 1, pageCount);
+            }
+        });
+        pageLabel.appendChild(pageInput);
+        pageLabel.appendChild(document.createTextNode(` / ${pageCount.toLocaleString(this.locale)}`));
+        pager.appendChild(pageLabel);
+
+        const nextButton = document.createElement("button");
+        nextButton.type = "button";
+        nextButton.textContent = this.localize("UI_NextPage");
+        nextButton.disabled = this.measurementPageIndex >= pageCount - 1;
+        nextButton.addEventListener("click", () => this.goToMeasurementPage(this.measurementPageIndex + 1, pageCount));
+        pager.appendChild(nextButton);
+        content.appendChild(pager);
+    }
+
+    private goToMeasurementPage(pageIndex: number, pageCount: number): void {
+        this.measurementPageIndex = Math.max(0, Math.min(pageCount - 1, Math.trunc(pageIndex)));
+        this.requestRerender();
     }
 
     private syncGraphSettingsPanelBounds(workspace: HTMLElement): void {
@@ -769,7 +932,11 @@ export class Visual implements IVisual {
             const topPanel = document.createElement("aside");
             topPanel.className = "rlg-graph-top-panel";
             topPanel.setAttribute("aria-label", this.localize("UI_AdditionalPanel"));
-            topPanel.appendChild(this.renderTopMeasurementsTable(metingViews));
+            const topTable = this.renderTopMeasurementsTable(metingViews);
+            if (topTable.querySelector(".rlg-top-header-angled, .rlg-top-header-wrapped")) {
+                topPanel.style.flexShrink = "0";
+            }
+            topPanel.appendChild(topTable);
             graphContent.appendChild(topPanel);
         }
 
@@ -780,10 +947,13 @@ export class Visual implements IVisual {
             const leftPanel = document.createElement("aside");
             leftPanel.className = "rlg-graph-left-panel";
             leftPanel.setAttribute("aria-label", this.localize("UI_AdditionalPanel"));
-            const fixedReportWidth = this.getFourMeasurementReportWidth();
-            leftPanel.style.width = `${fixedReportWidth}px`;
-            leftPanel.style.minWidth = `${fixedReportWidth}px`;
-            leftPanel.style.maxWidth = `${fixedReportWidth}px`;
+            const windowSize = this.formattingSettings.reportWindowCard;
+            const width = Math.max(0, windowSize.width.value);
+            const height = Math.max(0, windowSize.height.value);
+            leftPanel.style.width = `${width || this.getFourMeasurementReportWidth()}px`;
+            if (height > 0) {
+                leftPanel.style.height = `${height}px`;
+            }
             if (metingViews.length > 4) {
                 const message = document.createElement("div");
                 message.className = "rlg-report-table-limit-message";
@@ -803,8 +973,16 @@ export class Visual implements IVisual {
             chartPanel.className = "rlg-graph-chart";
             chartPanel.style.width = "fit-content";
             chartPanel.style.maxWidth = "100%";
-            chartPanel.appendChild(this.renderGraph(metingViews, dnTDefinition));
+            const graphCard = this.renderGraph(metingViews, dnTDefinition);
+            chartPanel.appendChild(graphCard);
             graphRow.appendChild(chartPanel);
+            this.scheduleLayout(() => {
+                if (this.reportViewActive && this.showReportTable) {
+                    this.observeReportGraphLayout(graphCard);
+                    this.scheduleLayout(() => this.fitGraphHeightToAvailableWidth(graphCard, 0));
+                }
+                this.fitGraphHeightToAvailableWidth(graphCard, 0);
+            });
         }
         graphContent.appendChild(graphRow);
         graphPane.appendChild(graphContent);
@@ -812,36 +990,71 @@ export class Visual implements IVisual {
     }
 
     private getFourMeasurementReportWidth(): number {
+        const windowLines = this.formattingSettings.windowLinesCard;
+        const panelBorders = windowLines.showBorders.value ? 2 * Math.max(0, windowLines.width.value) : 0;
+        return this.getReportTableWidth(4) + panelBorders;
+    }
+
+    private getReportTableWidth(measurementCount: number): number {
         const spacing = this.formattingSettings.reportSpacingCard;
         const lines = this.formattingSettings.reportLinesCard;
-        const windowLines = this.formattingSettings.windowLinesCard;
-        const columnCount = 5;
+        const columnCount = measurementCount + 1;
         const cellHorizontalPadding = 12;
         const tableBorders = (columnCount + 1) * Math.max(0, lines.verticalWidth.value);
-        const panelBorders = windowLines.reportVisible.value ? 2 * Math.max(0, windowLines.reportWidth.value) : 0;
         return Math.ceil(
             Math.max(1, spacing.frequencyColumnWidth.value)
-            + 4 * Math.max(1, spacing.measurementColumnWidth.value)
+            + measurementCount * Math.max(1, spacing.measurementColumnWidth.value)
             + columnCount * cellHorizontalPadding
             + tableBorders
-            + panelBorders
         );
     }
 
     private renderTopMeasurementsTable(metingViews: MetingView[]): HTMLElement {
         const table = document.createElement("table");
         table.className = "rlg-top-measurements-table";
+        const descriptions = metingViews.map((view) =>
+            view.labelParts.find((part) => !this.isToelichtingColumn(part.header))?.text || view.metingKey
+        );
         const topDetailColumns = this.lastUpdateOptions?.dataViews?.[0]?.table?.columns
             .map((column, index) => ({ column, index }))
-            .filter(({ column }) => Boolean(column.roles?.topDetails)) || [];
+            .filter(({ column }) => Boolean(column.roles?.topDetails))
+            .map((detail, detailIndex) => ({ ...detail, detailIndex }))
+            .filter(({ column, index, detailIndex }) =>
+                !column.type?.bool
+                || !this.formattingSettings.topWindowColumnsCard.styles[`detail${detailIndex}`]?.hideWhenAllFalse?.value
+                || (this.topBooleanColumnsWithTrue?.has(index) ?? metingViews.some((view) => view.topDetails.get(index) === "true"))
+            ) || [];
         const toelichtingVisible = this.visibleSingleValueRoles.has("info");
         const thead = document.createElement("thead");
         const headerRow = document.createElement("tr");
-        const topHeaders = [this.localize("Format_Measurement"), this.localize("Format_Description"), ...(toelichtingVisible ? [this.localize("Format_Explanation")] : []), ...topDetailColumns.map(({ column }) => column.displayName)];
-        for (const [headerIndex, label] of topHeaders.entries()) {
+        const topHeaders = [
+            { key: "measurement", label: this.localize("Format_Measurement") },
+            { key: "description", label: this.localize("Format_Description") },
+            ...(toelichtingVisible ? [{ key: "toelichting", label: this.localize("Format_Explanation") }] : []),
+            ...topDetailColumns.map(({ column, detailIndex }) => ({ key: `detail${detailIndex}`, label: column.displayName }))
+        ];
+        for (const { key, label } of topHeaders) {
             const header = document.createElement("th");
-            header.className = `rlg-top-column-${headerIndex === 0 ? "measurement" : headerIndex === 1 ? "description" : headerIndex === 2 && toelichtingVisible ? "toelichting" : `detail${headerIndex - (toelichtingVisible ? 3 : 2)}`}`;
-            this.appendHtmlRichText(header, label);
+            header.className = `rlg-top-column-${key}`;
+            const style = this.formattingSettings.topWindowColumnsCard.styles[key];
+            const angle = Math.max(0, Math.min(90, style?.headerAngle.value ?? 0));
+            const wrapWidth = style?.headerWrap.value ? Math.max(1, style.headerWrapWidth.value) : undefined;
+            const alignmentValue = style?.headerVerticalAlignment.value.value;
+            const verticalAlignment = typeof alignmentValue === "string" ? alignmentValue : undefined;
+            if (verticalAlignment === "top" || verticalAlignment === "middle" || verticalAlignment === "bottom") {
+                header.style.verticalAlign = verticalAlignment;
+            }
+            if (angle > 0) {
+                this.renderRotatedTopHeader(header, label, angle, wrapWidth, verticalAlignment);
+            } else if (wrapWidth !== undefined) {
+                const text = document.createElement("span");
+                text.className = "rlg-top-header-wrapped";
+                text.style.maxWidth = `${wrapWidth}px`;
+                this.appendHtmlRichText(text, label);
+                header.appendChild(text);
+            } else {
+                this.appendHtmlRichText(header, label);
+            }
             headerRow.appendChild(header);
         }
         thead.appendChild(headerRow);
@@ -849,14 +1062,15 @@ export class Visual implements IVisual {
         const tbody = document.createElement("tbody");
         for (const [index, metingView] of metingViews.entries()) {
             const row = document.createElement("tr");
+            this.bindMeasurementTooltip(row, metingView);
             const measurement = document.createElement("td");
             measurement.className = "rlg-top-column-measurement";
             measurement.style.backgroundColor = metingView.labelParts.find((part) => part.swatchColorHex)?.swatchColorHex || "#d1d5db";
-            measurement.appendChild(document.createTextNode(String(index + 1)));
+            measurement.appendChild(document.createTextNode(String((this.measurementPageOffset || 0) + index + 1)));
             row.appendChild(measurement);
             const description = document.createElement("td");
             description.className = "rlg-top-column-description";
-            description.textContent = metingView.labelParts.find((part) => !this.isToelichtingColumn(part.header))?.text || metingView.metingKey;
+            description.textContent = descriptions[index];
             row.appendChild(description);
             if (toelichtingVisible) {
                 const toelichting = document.createElement("td");
@@ -864,16 +1078,78 @@ export class Visual implements IVisual {
                 toelichting.textContent = metingView.labelParts.find((part) => this.isToelichtingColumn(part.header))?.text || "";
                 row.appendChild(toelichting);
             }
-            for (const [{ index: columnIndex }, detailIndex] of topDetailColumns.map((column, index) => [column, index] as const)) {
+            for (const { column, index: columnIndex, detailIndex } of topDetailColumns) {
                 const cell = document.createElement("td");
                 cell.className = `rlg-top-column-detail${detailIndex}`;
-                cell.textContent = metingView.topDetails.get(columnIndex) || "";
+                const value = metingView.topDetails.get(columnIndex) || "";
+                if (column.type?.bool) {
+                    this.setBooleanCellValue(cell, value);
+                } else {
+                    cell.textContent = value;
+                }
                 row.appendChild(cell);
             }
             tbody.appendChild(row);
         }
         table.appendChild(tbody);
         return table;
+    }
+
+    private setBooleanCellValue(cell: HTMLElement, value: string): void {
+        cell.textContent = value === "true" ? "\u2713" : "";
+        if (value === "true" || value === "false") {
+            cell.setAttribute("aria-label", this.localize(value === "true" ? "UI_True" : "UI_False"));
+        }
+    }
+
+    private renderRotatedTopHeader(header: HTMLElement, text: string, angle: number, wrapWidth?: number, verticalAlignment?: string): void {
+        header.className += " rlg-top-header-angled";
+        const bounds = document.createElement("span");
+        bounds.className = "rlg-top-header-rotation";
+        bounds.style.visibility = "hidden";
+        const label = document.createElement("span");
+        const nativeVertical = angle === 90 && CSS.supports("writing-mode", "sideways-lr");
+        label.className = "rlg-top-header-rotation-label";
+        if (nativeVertical) {
+            label.className += " rlg-top-header-vertical";
+        } else {
+            label.style.transform = `translate(-50%, -50%) rotate(${-angle}deg)`;
+        }
+        if (wrapWidth !== undefined) {
+            label.className += " rlg-top-header-wrapped";
+            if (verticalAlignment === "bottom") {
+                label.style.textAlign = "start";
+            } else if (verticalAlignment === "middle") {
+                label.style.textAlign = "center";
+            } else if (verticalAlignment === "top") {
+                label.style.textAlign = "end";
+            }
+            if (nativeVertical) {
+                label.style.maxHeight = `${wrapWidth}px`;
+            } else {
+                label.style.maxWidth = `${wrapWidth}px`;
+            }
+        }
+        this.appendHtmlRichText(label, text);
+        bounds.appendChild(label);
+        header.appendChild(bounds);
+        this.scheduleLayout(() => {
+            if (!header.isConnected) {
+                return;
+            }
+            label.style.textDecoration = getComputedStyle(header).textDecoration;
+            const width = label.offsetWidth;
+            const height = label.offsetHeight;
+            if (nativeVertical) {
+                bounds.style.width = `${width + 2}px`;
+                bounds.style.height = `${height + 2}px`;
+            } else {
+                const radians = angle * Math.PI / 180;
+                bounds.style.width = `${Math.ceil(width * Math.cos(radians) + height * Math.sin(radians)) + 2}px`;
+                bounds.style.height = `${Math.ceil(width * Math.sin(radians) + height * Math.cos(radians)) + 2}px`;
+            }
+            bounds.style.visibility = "visible";
+        });
     }
 
     private renderReportTable(metingViews: MetingView[], dnTDefinition: RowDefinition | undefined): HTMLElement {
@@ -897,17 +1173,18 @@ export class Visual implements IVisual {
         const reportFrequencyRows = this.buildReportFrequencyRows(frequencies);
         const table = document.createElement("table");
         table.className = "rlg-report-table";
+        table.style.width = `${this.getReportTableWidth(metingViews.length)}px`;
         const thead = document.createElement("thead");
         const measurementRow = document.createElement("tr");
         const frequencyHeader = document.createElement("th");
         frequencyHeader.rowSpan = 4;
         frequencyHeader.className = "rlg-report-frequency-cell";
-        this.appendHtmlRichText(frequencyHeader, this.getFrequencyGroupTitle());
+        this.appendHtmlRichText(frequencyHeader, this.formattingSettings.reportTextCard.firstColumnHeader.value.trim() || this.localize("Format_Frequency"));
         measurementRow.appendChild(frequencyHeader);
         for (const [index, metingView] of metingViews.entries()) {
             const header = document.createElement("th");
             header.className = "rlg-report-measurement-index";
-            header.textContent = String(index + 1);
+            header.textContent = String((this.measurementPageOffset || 0) + index + 1);
             header.style.background = metingView.labelParts.find((part) => part.swatchColorHex)?.swatchColorHex || "#d1d5db";
             measurementRow.appendChild(header);
         }
@@ -917,7 +1194,7 @@ export class Visual implements IVisual {
         for (const metingView of metingViews) {
             const header = document.createElement("th");
             header.className = "rlg-report-measurement-cell";
-            this.appendHtmlRichText(header, this.getFrequencyGroupTitle());
+            this.appendHtmlRichText(header, dnTDefinition.label);
             header.title = metingView.labelParts.map((part) => part.text).join(" / ");
             metricRow.appendChild(header);
         }
@@ -959,19 +1236,27 @@ export class Visual implements IVisual {
                 cell.textContent = reportRow.frequency
                     ? this.formatReportNumber(metingView.matrix.get(this.buildRowFrequencyKey(dnTDefinition.role, reportRow.frequency)) || "")
                     : "";
+                if (reportRow.frequency && cell.textContent) {
+                    this.bindMeasurementTooltip(cell, metingView, [
+                        { displayName: this.localize("UI_Frequency"), value: `${reportRow.frequency} Hz` },
+                        { displayName: dnTDefinition.label, value: cell.textContent }
+                    ]);
+                }
                 row.appendChild(cell);
             }
             tbody.appendChild(row);
         }
 
+        const showDnTAKRoom = this.isSingleValueRoleAvailable("dnTAKVerblijfsruimte") && this.visibleSingleValueRoles.has("dnTAKVerblijfsruimte");
+        const showDnTAKArea = this.isSingleValueRoleAvailable("dnTAKVerblijfsgebied") && this.visibleSingleValueRoles.has("dnTAKVerblijfsgebied");
         if (this.isSingleValueRoleAvailable("dnTA") && this.visibleSingleValueRoles.has("dnTA")) {
-            this.appendReportSummaryRow(tbody, this.getSingleValueRoleLabel("dnTA", "DnT,A"), "dnTA", metingViews);
+            this.appendReportSummaryRow(tbody, this.getSingleValueRoleLabel("dnTA", "DnT,A"), "dnTA", metingViews, showDnTAKRoom || showDnTAKArea ? 1 : 0);
         }
-        if (this.isSingleValueRoleAvailable("dnTAKVerblijfsruimte") && this.visibleSingleValueRoles.has("dnTAKVerblijfsruimte")) {
-            this.appendReportSummaryRow(tbody, this.getSingleValueRoleLabel("dnTAKVerblijfsruimte", "DnT,A;k VR"), "dnTAKVerblijfsruimte", metingViews);
+        if (showDnTAKRoom) {
+            this.appendReportSummaryRow(tbody, this.getSingleValueRoleLabel("dnTAKVerblijfsruimte", "DnT,A;k VR"), "dnTAKVerblijfsruimte", metingViews, 1);
         }
-        if (this.isSingleValueRoleAvailable("dnTAKVerblijfsgebied") && this.visibleSingleValueRoles.has("dnTAKVerblijfsgebied")) {
-            this.appendReportSummaryRow(tbody, this.getSingleValueRoleLabel("dnTAKVerblijfsgebied", "DnT,A;k VG"), "dnTAKVerblijfsgebied", metingViews);
+        if (showDnTAKArea) {
+            this.appendReportSummaryRow(tbody, this.getSingleValueRoleLabel("dnTAKVerblijfsgebied", "DnT,A;k VG"), "dnTAKVerblijfsgebied", metingViews, 0);
         }
         table.appendChild(tbody);
         card.appendChild(table);
@@ -982,7 +1267,8 @@ export class Visual implements IVisual {
         tbody: HTMLTableSectionElement,
         label: string,
         role: string,
-        metingViews: MetingView[]
+        metingViews: MetingView[],
+        decimals: number
     ): void {
         const summaryRow = document.createElement("tr");
         summaryRow.className = `rlg-report-table-summary rlg-report-summary-${role}`;
@@ -992,10 +1278,50 @@ export class Visual implements IVisual {
         for (const metingView of metingViews) {
             const cell = document.createElement("td");
             cell.className = "rlg-report-measurement-cell";
-            cell.textContent = this.formatReportNumber(metingView.singleValues.get(role) || "");
+            cell.textContent = this.formatReportNumber(metingView.singleValues.get(role) || "", decimals);
+            if (cell.textContent) {
+                this.bindMeasurementTooltip(cell, metingView, [{ displayName: label, value: cell.textContent }]);
+            }
             summaryRow.appendChild(cell);
         }
         tbody.appendChild(summaryRow);
+    }
+
+    private bindMeasurementTooltip(
+        element: HTMLElement,
+        measurement: MetingView,
+        additionalItems: Array<{ displayName: string; value: string }> = []
+    ): void {
+        element.addEventListener("mouseenter", (event: MouseEvent) => {
+            const dataItems = measurement.labelParts
+                .filter((part) => part.text.length > 0)
+                .map((part) => ({ displayName: part.header, value: part.text }));
+            if (dataItems.length === 0) {
+                dataItems.push({ displayName: this.localize("UI_Measurement"), value: measurement.metingKey });
+            }
+            this.host.tooltipService.show({
+                coordinates: [event.clientX, event.clientY],
+                isTouchEvent: false,
+                identities: [this.getMeasurementSelectionId(measurement)],
+                dataItems: [...dataItems, ...additionalItems]
+            });
+        });
+        element.addEventListener("mouseleave", () => {
+            this.host.tooltipService.hide({ isTouchEvent: false, immediately: true });
+        });
+    }
+
+    private getMeasurementSelectionId(measurement: MetingView): ISelectionId {
+        if (!measurement.selectionId) {
+            const table = this.lastUpdateOptions?.dataViews?.[0]?.table;
+            if (!table) {
+                throw new Error("Cannot create a measurement selection without the active data table.");
+            }
+            measurement.selectionId = this.host.createSelectionIdBuilder()
+                .withTable(table, measurement.sourceIndex)
+                .createSelectionId();
+        }
+        return measurement.selectionId;
     }
 
     private buildReportFrequencyRows(frequencies: string[]): ReportFrequencyRow[] {
@@ -1242,14 +1568,25 @@ export class Visual implements IVisual {
 
         const table = document.createElement("table");
         table.className = "rlg-measurement-details-table";
+        const descriptionStyle = this.formattingSettings.extraDataValuesCard.getStyle("description");
+        const descriptionHeaderStyle = this.formattingSettings.extraDataHeadersCard.getStyle("description");
+        const descriptions = this.measurementDetailRows.map((row) => this.formatExtraDataValue(row.description, descriptionStyle));
+        const columns = this.measurementDetailColumns
+            .map((column, index) => ({ column, index }))
+            .filter(({ column, index }) =>
+                !column.source.type?.bool
+                || !this.formattingSettings.extraDataValuesCard.getStyle(`detail${index}`).hideWhenAllFalse?.value
+                || (this.measurementDetailBooleanColumnsWithTrue?.has(column.colIndex)
+                    ?? this.measurementDetailRows.some((row) => row.values.get(column.colIndex) === "true"))
+            );
         const thead = document.createElement("thead");
         const headerRow = document.createElement("tr");
 
         const descriptionHeader = document.createElement("th");
         this.appendHtmlRichText(descriptionHeader, this.localize("Format_Description"));
-        this.applyExtraDataColumnStyle(descriptionHeader, this.formattingSettings.extraDataHeadersCard.getStyle("description"));
+        this.applyExtraDataColumnStyle(descriptionHeader, descriptionHeaderStyle);
         headerRow.appendChild(descriptionHeader);
-        for (const [index, column] of this.measurementDetailColumns.entries()) {
+        for (const { column, index } of columns) {
             const th = document.createElement("th");
             this.appendHtmlRichText(th, column.label);
             this.applyExtraDataColumnStyle(th, this.formattingSettings.extraDataHeadersCard.getStyle(`detail${index}`));
@@ -1259,17 +1596,21 @@ export class Visual implements IVisual {
         table.appendChild(thead);
 
         const tbody = document.createElement("tbody");
-        for (const row of this.measurementDetailRows) {
+        for (const [rowIndex, row] of this.measurementDetailRows.entries()) {
             const tr = document.createElement("tr");
             const description = document.createElement("td");
-            const descriptionStyle = this.formattingSettings.extraDataValuesCard.getStyle("description");
-            description.textContent = this.formatExtraDataValue(row.description, descriptionStyle);
+            description.textContent = descriptions[rowIndex];
             this.applyExtraDataColumnStyle(description, descriptionStyle);
             tr.appendChild(description);
-            for (const [index, column] of this.measurementDetailColumns.entries()) {
+            for (const { column, index } of columns) {
                 const td = document.createElement("td");
                 const valueStyle = this.formattingSettings.extraDataValuesCard.getStyle(`detail${index}`);
-                td.textContent = this.formatExtraDataValue(row.values.get(column.colIndex) || "", valueStyle);
+                const value = row.values.get(column.colIndex) || "";
+                if (column.source.type?.bool) {
+                    this.setBooleanCellValue(td, value);
+                } else {
+                    td.textContent = this.formatExtraDataValue(value, valueStyle);
+                }
                 this.applyExtraDataColumnStyle(td, valueStyle);
                 tr.appendChild(td);
             }
@@ -1432,10 +1773,11 @@ export class Visual implements IVisual {
     private renderGraph(metingViews: MetingView[], dnTDefinition: RowDefinition | undefined): HTMLElement {
         const panel = document.createElement("div");
         const graphPadding = this.formattingSettings.graphPaddingCard;
-        panel.className = "rlg-graph-card";
-        panel.style.setProperty("--rlg-graph-padding-top", `${graphPadding.topPadding.value}px`);
+        const fitToReportTable = this.reportViewActive && this.showReportTable;
+        panel.className = fitToReportTable ? "rlg-graph-card rlg-report-graph-card" : "rlg-graph-card";
+        panel.style.setProperty("--rlg-graph-padding-top", `${fitToReportTable ? 0 : graphPadding.topPadding.value}px`);
         panel.style.setProperty("--rlg-graph-padding-right", `${graphPadding.rightPadding.value}px`);
-        panel.style.setProperty("--rlg-graph-padding-bottom", `${graphPadding.bottomPadding.value}px`);
+        panel.style.setProperty("--rlg-graph-padding-bottom", `${fitToReportTable ? 0 : graphPadding.bottomPadding.value}px`);
         panel.style.setProperty("--rlg-graph-padding-left", `${graphPadding.leftPadding.value}px`);
         if (!dnTDefinition) {
             panel.textContent = this.localize("UI_ConnectDnTForGraph");
@@ -1554,6 +1896,7 @@ export class Visual implements IVisual {
         const selectedStyle = this.formattingSettings.graphSelectedCard;
         const highContrastDashPatterns = ["none", "8 3", "2 3", "10 3 2 3", "1 3", "6 2 2 2"];
         for (const [seriesIndex, item] of series.entries()) {
+            const selectionId = item.selectionId;
             const selected = this.selectedGraphSeries.has(item.key);
             const hasSelection = this.selectedGraphSeries.size > 0;
             const opacity = hasSelection && !selected ? Math.max(0, Math.min(1, selectedStyle.dimmedOpacity.value)) : 0.7;
@@ -1563,24 +1906,24 @@ export class Visual implements IVisual {
             hit.setAttribute("role", "button");
             hit.setAttribute("aria-label", `${this.localize("UI_SelectMeasurement")}: ${item.label}`);
             hit.setAttribute("aria-pressed", String(selected));
-            this.bindContextMenu(hit, item.selectionId);
-            hit.addEventListener("click", (event: MouseEvent) => this.toggleGraphSeries(item.key, item.selectionId, event.ctrlKey));
-            this.bindKeyboardActivation(hit as unknown as HTMLElement, (event) => this.toggleGraphSeries(item.key, item.selectionId, event.ctrlKey));
+            this.bindContextMenu(hit, selectionId);
+            hit.addEventListener("click", (event: MouseEvent) => this.toggleGraphSeries(item.key, selectionId, event.ctrlKey));
+            this.bindKeyboardActivation(hit as unknown as HTMLElement, (event) => this.toggleGraphSeries(item.key, selectionId, event.ctrlKey));
             const line = this.appendSvg(svg, "path", { d: path, fill: "none", stroke: item.color, "stroke-width": selected ? selectedStyle.selectedLineWidth.value : unselectedStyle.lineWidth.value, "stroke-opacity": opacity });
             line.setAttribute("data-series-index", String(seriesIndex));
             if (this.host.colorPalette.isHighContrast) {
                 line.setAttribute("stroke-dasharray", highContrastDashPatterns[seriesIndex % highContrastDashPatterns.length]);
             }
-            this.bindContextMenu(line, item.selectionId);
+            this.bindContextMenu(line, selectionId);
             for (const point of item.points) {
                 const circle = this.appendSvg(svg, "circle", { cx: x(point.hz), cy: y(point.value), r: Math.sqrt((selected ? selectedStyle.selectedPointSize.value : unselectedStyle.pointSize.value) / Math.PI), fill: item.color, "fill-opacity": opacity, cursor: "pointer" });
-                this.bindContextMenu(circle, item.selectionId);
-                circle.addEventListener("click", (event: MouseEvent) => this.toggleGraphSeries(item.key, item.selectionId, event.ctrlKey));
+                this.bindContextMenu(circle, selectionId);
+                circle.addEventListener("click", (event: MouseEvent) => this.toggleGraphSeries(item.key, selectionId, event.ctrlKey));
                 circle.addEventListener("mouseenter", (event: MouseEvent) => {
                     this.host.tooltipService.show({
                         coordinates: [event.clientX, event.clientY],
                         isTouchEvent: false,
-                        identities: [item.selectionId],
+                        identities: [selectionId],
                         dataItems: [
                             { displayName: this.localize("UI_Measurement"), value: item.label, color: item.color },
                             { displayName: this.localize("UI_Frequency"), value: `${this.formatFrequency(point.hz)} Hz` },
@@ -1624,9 +1967,28 @@ export class Visual implements IVisual {
                 this.appendSvg(svg, "rect", { x: alignedYTitleBox.x, y: alignedYTitleBox.y, width: alignedYTitleBox.width, height: alignedYTitleBox.height, fill: "none", stroke: "#f97316", "stroke-width": 1, "stroke-dasharray": "4 3", "pointer-events": "none" });
             }
             this.fitSvgToTitleBounds(svg, alignedXTitleBox, alignedYTitleBox, xLabelBox, yLabelBox);
-            this.scheduleLayout(() => this.fitGraphHeightToAvailableWidth(panel, 0));
         });
         return panel;
+    }
+
+    private observeReportGraphLayout(panel: HTMLElement): void {
+        const graphPane = panel.closest<HTMLElement>(".rlg-graph-pane");
+        const graphRow = panel.closest<HTMLElement>(".rlg-graph-content-row");
+        const reportPanel = graphRow?.querySelector<HTMLElement>(".rlg-graph-left-panel");
+        if (!graphPane || !graphRow || !reportPanel) {
+            return;
+        }
+
+        const observer = new ResizeObserver(() => this.fitGraphHeightToAvailableWidth(panel, 0));
+        this.reportGraphResizeObserver = observer;
+        observer.observe(graphPane);
+        observer.observe(graphRow);
+        observer.observe(reportPanel, { box: "border-box" });
+        const settingsPanel = panel.closest<HTMLElement>(".rlg-workspace")
+            ?.querySelector<HTMLElement>(".rlg-graph-settings-panel");
+        if (settingsPanel) {
+            observer.observe(settingsPanel, { box: "border-box" });
+        }
     }
 
     private fitGraphHeightToAvailableWidth(panel: HTMLElement, attempt: number): void {
@@ -1643,15 +2005,27 @@ export class Visual implements IVisual {
         const reportPanel = graphRow.querySelector<HTMLElement>(".rlg-graph-left-panel");
         const reportStyle = reportPanel ? getComputedStyle(reportPanel) : undefined;
         const reportWidth = reportPanel
-            ? reportPanel.getBoundingClientRect().width
+            ? reportPanel.offsetWidth
                 + parseFloat(reportStyle?.marginLeft || "0")
                 + parseFloat(reportStyle?.marginRight || "0")
             : 0;
         const settingsPanel = workspace?.querySelector<HTMLElement>(".rlg-graph-settings-panel");
         const settingsWidth = settingsPanel && !settingsPanel.hidden
-            ? settingsPanel.getBoundingClientRect().width
+            ? settingsPanel.offsetWidth
             : 0;
         const availableWidth = Math.max(1, graphPane.clientWidth - reportWidth - settingsWidth);
+        if (this.reportViewActive && reportPanel && reportStyle) {
+            const chartPanel = panel.parentElement;
+            if (chartPanel) {
+                chartPanel.style.height = reportStyle.height;
+                chartPanel.style.maxHeight = "100%";
+                chartPanel.style.alignSelf = "flex-start";
+                chartPanel.style.width = `${availableWidth}px`;
+                chartPanel.style.flex = "0 0 auto";
+                panel.style.height = "100%";
+            }
+            return;
+        }
         const bounds = panel.getBoundingClientRect();
         if (bounds.width <= availableWidth + 0.5 || bounds.height <= 0) {
             return;
@@ -1727,25 +2101,23 @@ export class Visual implements IVisual {
             const label = view.labelParts.map((part) => part.text).filter(Boolean).join(" - ") || view.metingKey;
             const color = view.labelParts.map((part) => part.swatchColorHex).find(Boolean) || this.host.colorPalette.getColor(view.metingKey).value;
             const points = view.frequencies.map((frequency) => ({ hz: this.parseFrequency(frequency), value: this.parseMetric(view.matrix.get(this.buildRowFrequencyKey(dnTDefinition.role, frequency)) || "") })).filter((point) => Number.isFinite(point.hz) && Number.isFinite(point.value)).sort((a, b) => a.hz - b.hz);
-            return { key: view.metingKey, label, color, selectionId: view.selectionId, points };
+            return { key: view.metingKey, label, color, selectionId: this.getMeasurementSelectionId(view), points };
         }).filter((item) => item.points.length > 0);
     }
 
     private getGraphFrequencyDomain(available: number[]): number[] {
-        if (available.length === 0 || this.graphFrequencyMode === "available") {
+        if (available.length === 0) {
             return available;
         }
+        let start = available[0];
+        let end = available[available.length - 1];
         if (this.graphFrequencyMode === "extended") {
-            const lower = [...GRAPH_FREQUENCIES].reverse().find((frequency) => frequency < available[0]);
-            const upper = GRAPH_FREQUENCIES.find((frequency) => frequency > available[available.length - 1]);
-            return Array.from(new Set([
-                ...(lower === undefined ? [] : [lower]),
-                ...available,
-                ...(upper === undefined ? [] : [upper])
-            ])).sort((a, b) => a - b);
+            start = [...GRAPH_FREQUENCIES].reverse().find((frequency) => frequency < start) ?? start;
+            end = GRAPH_FREQUENCIES.find((frequency) => frequency > end) ?? end;
+        } else if (this.graphFrequencyMode === "custom") {
+            start = Math.min(this.graphFrequencyStart, this.graphFrequencyEnd);
+            end = Math.max(this.graphFrequencyStart, this.graphFrequencyEnd);
         }
-        const start = Math.min(this.graphFrequencyStart, this.graphFrequencyEnd);
-        const end = Math.max(this.graphFrequencyStart, this.graphFrequencyEnd);
         return Array.from(new Set([
             ...GRAPH_FREQUENCIES.filter((frequency) => frequency >= start && frequency <= end),
             ...available.filter((frequency) => frequency >= start && frequency <= end)
@@ -2131,6 +2503,7 @@ export class Visual implements IVisual {
 
     private requestRerender(): void {
         if (this.lastUpdateOptions) {
+            this.suppressDataUpdateHandling = true;
             this.update(this.lastUpdateOptions);
         }
     }
@@ -2194,10 +2567,9 @@ export class Visual implements IVisual {
         style.setProperty("--rlg-report-title-text-decoration", reportTitle.underline.value ? "underline" : "none");
         style.setProperty("--rlg-report-title-color", reportTitle.color.value.value);
         style.setProperty("--rlg-report-title-bg", reportTitle.backgroundColor.value.value);
-        this.applyWindowLine(style, "report", windowLines.reportVisible.value, windowLines.reportColor.value.value, windowLines.reportWidth.value);
-        this.applyWindowLine(style, "graph", windowLines.graphVisible.value, windowLines.graphColor.value.value, windowLines.graphWidth.value);
-        this.applyWindowLine(style, "table", windowLines.tableVisible.value, windowLines.tableColor.value.value, windowLines.tableWidth.value);
-        this.applyWindowLine(style, "side", windowLines.sideVisible.value, windowLines.sideColor.value.value, windowLines.sideWidth.value);
+        style.setProperty("--rlg-window-border", windowLines.showBorders.value
+            ? `${Math.max(0, windowLines.width.value)}px solid ${windowLines.color.value.value}`
+            : "0 solid transparent");
         this.applyReportTextStyle(style, "frequency", reportText.frequency);
         this.applyReportTextStyle(style, "measurement", reportText.measurement);
         this.applyReportTextStyle(style, "dnta", reportSummary.dnTA);
@@ -2258,12 +2630,8 @@ export class Visual implements IVisual {
         style.setProperty(`--rlg-report-${prefix}-bg`, settings.backgroundColor.value.value);
     }
 
-    private applyWindowLine(style: CSSStyleDeclaration, prefix: string, visible: boolean, color: string, width: number): void {
-        style.setProperty(`--rlg-${prefix}-window-border`, visible ? `${Math.max(0, width)}px solid ${color}` : "0 solid transparent");
-    }
-
-    private formatReportNumber(value: string): string {
-        const decimals = Math.max(0, Math.min(6, this.formattingSettings.reportTextCard.decimals.value));
+    private formatReportNumber(value: string, decimalPlaces: number = this.formattingSettings.reportTextCard.decimals.value): string {
+        const decimals = Math.max(0, Math.min(6, decimalPlaces));
         const numeric = this.parseMetric(value);
         if (!Number.isFinite(numeric)) {
             return value;
@@ -2495,14 +2863,16 @@ export class Visual implements IVisual {
             summaryRow.className = this.selectedGraphSeries.has(metingView.metingKey)
                 ? "rlg-summary-row rlg-summary-row-selected"
                 : "rlg-summary-row";
+            this.bindMeasurementTooltip(summaryRow, metingView);
             summaryRow.tabIndex = 0;
             summaryRow.setAttribute("aria-selected", String(this.selectedGraphSeries.has(metingView.metingKey)));
             summaryRow.setAttribute("aria-label", `${this.localize("UI_SelectMeasurement")}: ${metingView.labelParts.map((part) => part.text).join(", ")}`);
-            this.bindContextMenu(summaryRow, metingView.selectionId);
+            const selectionId = this.getMeasurementSelectionId(metingView);
+            this.bindContextMenu(summaryRow, selectionId);
             summaryRow.addEventListener("click", (event: MouseEvent) => {
-                this.toggleGraphSeries(metingView.metingKey, metingView.selectionId, event.ctrlKey);
+                this.toggleGraphSeries(metingView.metingKey, selectionId, event.ctrlKey);
             });
-            this.bindKeyboardActivation(summaryRow, (event) => this.toggleGraphSeries(metingView.metingKey, metingView.selectionId, event.ctrlKey));
+            this.bindKeyboardActivation(summaryRow, (event) => this.toggleGraphSeries(metingView.metingKey, selectionId, event.ctrlKey));
             const toggleHandler = (): void => {
                 if (this.expandedMetingKeys.has(metingView.metingKey)) {
                     this.expandedMetingKeys.delete(metingView.metingKey);
@@ -2580,7 +2950,7 @@ export class Visual implements IVisual {
                 for (const detailDefinition of detailDefinitions) {
                     const detailRow = document.createElement("tr");
                     detailRow.className = "rlg-detail-row";
-                    this.bindContextMenu(detailRow, metingView.selectionId);
+                    this.bindContextMenu(detailRow, selectionId);
 
                     const detailLabel = document.createElement("td");
                     detailLabel.className = "rlg-row-key rlg-detail-row-key rlg-col-description rlg-frozen-detail";
@@ -2685,7 +3055,7 @@ export class Visual implements IVisual {
 
     private buildMetingViews(
         table: DataViewTable,
-        rows: ParsedRow[],
+        rows: Iterable<ParsedRow>,
         rowDefinitions: RowDefinition[],
         labelColumnDefs: MetingLabelColumnDef[],
         metingColIndexes: number[]
@@ -2697,8 +3067,20 @@ export class Visual implements IVisual {
         const keyColIndexes = metingColIndexes.slice(0, 2);
         const otherColIndexes = metingColIndexes.slice(keyColIndexes.length);
 
-        const rowsByPrimary = new Map<string, ParsedRow[]>();
-        const keyValuesByPrimary = new Map<string, Map<number, string>>();
+        interface MeasurementAccumulator {
+            sourceIndex: number;
+            keyValues: Map<number, string>;
+            otherValues: Map<number, Set<string>>;
+            frequencies: Set<string>;
+            singleValues: Map<string, string>;
+            measurementDetails: Map<number, string>;
+            topDetails: Map<number, string>;
+            warnings: Set<string>;
+            matrix: Map<string, string>;
+            hasAnyValue: boolean;
+        }
+
+        const measurementsByPrimary = new Map<string, MeasurementAccumulator>();
         const primaryOrder: string[] = [];
         for (const row of rows) {
             const keyValues = keyColIndexes.map((colIndex) => row.metingValues.get(colIndex) || "");
@@ -2706,41 +3088,80 @@ export class Visual implements IVisual {
                 continue;
             }
             const primaryValue = keyValues.join(" | ");
-            if (!rowsByPrimary.has(primaryValue)) {
-                rowsByPrimary.set(primaryValue, []);
-                keyValuesByPrimary.set(primaryValue, new Map(keyColIndexes.map((colIndex, index) => [colIndex, keyValues[index]])));
+            let measurement = measurementsByPrimary.get(primaryValue);
+            if (!measurement) {
+                measurement = {
+                    sourceIndex: row.sourceIndex,
+                    keyValues: new Map(keyColIndexes.map((colIndex, index) => [colIndex, keyValues[index]])),
+                    otherValues: new Map(),
+                    frequencies: new Set(),
+                    singleValues: new Map(),
+                    measurementDetails: new Map(),
+                    topDetails: new Map(),
+                    warnings: new Set(),
+                    matrix: new Map(),
+                    hasAnyValue: false
+                };
+                measurementsByPrimary.set(primaryValue, measurement);
                 primaryOrder.push(primaryValue);
             }
-            rowsByPrimary.get(primaryValue)!.push(row);
-        }
-
-        // Every other Meting field must resolve to at most one distinct value per primary value;
-        // conflicting values mean the data isn't consistent enough to build a single row.
-        const conflicts: string[] = [];
-        const resolvedOtherValuesByPrimary = new Map<string, Map<number, string>>();
-
-        for (const primaryValue of primaryOrder) {
-            const groupRows = rowsByPrimary.get(primaryValue)!;
-            const resolved = new Map<number, string>();
 
             for (const colIndex of otherColIndexes) {
-                const distinctValues = new Set<string>();
-                for (const row of groupRows) {
-                    const value = row.metingValues.get(colIndex) || "";
-                    if (value.length > 0) {
-                        distinctValues.add(value);
+                const value = row.metingValues.get(colIndex) || "";
+                if (value.length > 0) {
+                    let distinctValues = measurement.otherValues.get(colIndex);
+                    if (!distinctValues) {
+                        distinctValues = new Set<string>();
+                        measurement.otherValues.set(colIndex, distinctValues);
                     }
-                }
-
-                if (distinctValues.size > 1) {
-                    const fieldLabel = this.findLabelForColIndex(labelColumnDefs, colIndex);
-                    conflicts.push(`"${primaryValue}" heeft meerdere waarden voor "${fieldLabel}": ${Array.from(distinctValues).join(", ")}`);
-                } else if (distinctValues.size === 1) {
-                    resolved.set(colIndex, Array.from(distinctValues)[0]);
+                    distinctValues.add(value);
                 }
             }
 
-            resolvedOtherValuesByPrimary.set(primaryValue, resolved);
+            measurement.frequencies.add(row.frequency);
+            for (const role of SINGLE_VALUE_ROLES) {
+                const value = row.singleValues.get(role) || "";
+                const existing = measurement.singleValues.get(role);
+                if (existing === undefined || existing.length === 0 && value.length > 0) {
+                    measurement.singleValues.set(role, value);
+                }
+            }
+            for (const [colIndex, value] of row.measurementDetailValues) {
+                const existing = measurement.measurementDetails.get(colIndex);
+                if (existing === undefined || existing.length === 0 && value.length > 0) {
+                    measurement.measurementDetails.set(colIndex, value);
+                }
+            }
+            for (const [colIndex, value] of row.topDetailValues) {
+                const existing = measurement.topDetails.get(colIndex);
+                if (existing === undefined || existing.length === 0 && value.length > 0) {
+                    measurement.topDetails.set(colIndex, value);
+                }
+            }
+            for (const value of row.warningValues.values()) {
+                if (value.length > 0) {
+                    measurement.warnings.add(value);
+                }
+            }
+            for (const rowDefinition of rowDefinitions) {
+                const value = rowDefinition.selector(row);
+                if (value.length > 0) {
+                    measurement.hasAnyValue = true;
+                    measurement.matrix.set(this.buildRowFrequencyKey(rowDefinition.role, row.frequency), value);
+                }
+            }
+        }
+
+        const conflicts: string[] = [];
+        for (const primaryValue of primaryOrder) {
+            const measurement = measurementsByPrimary.get(primaryValue)!;
+            for (const colIndex of otherColIndexes) {
+                const distinctValues = measurement.otherValues.get(colIndex);
+                if (distinctValues && distinctValues.size > 1) {
+                    const fieldLabel = this.findLabelForColIndex(labelColumnDefs, colIndex);
+                    conflicts.push(`"${primaryValue}" heeft meerdere waarden voor "${fieldLabel}": ${Array.from(distinctValues).join(", ")}`);
+                }
+            }
         }
 
         if (conflicts.length > 0) {
@@ -2749,12 +3170,15 @@ export class Visual implements IVisual {
 
         const metingViews: MetingView[] = [];
         for (const primaryValue of primaryOrder) {
-            const groupRows = rowsByPrimary.get(primaryValue)!;
-            const resolvedOthers = resolvedOtherValuesByPrimary.get(primaryValue)!;
-
-            const metingValues = new Map<number, string>(keyValuesByPrimary.get(primaryValue)!);
-            for (const [colIndex, value] of resolvedOthers) {
-                metingValues.set(colIndex, value);
+            const measurement = measurementsByPrimary.get(primaryValue)!;
+            const metingValues = new Map<number, string>(measurement.keyValues);
+            for (const [colIndex, distinctValues] of measurement.otherValues) {
+                if (distinctValues.size === 1) {
+                    const resolvedValue = distinctValues.values().next().value;
+                    if (resolvedValue !== undefined) {
+                        metingValues.set(colIndex, resolvedValue);
+                    }
+                }
             }
 
             const labelParts = labelColumnDefs.map((def) => {
@@ -2768,57 +3192,17 @@ export class Visual implements IVisual {
                 };
             });
 
-            const frequencies = this.getFrequenciesInDataOrder(groupRows.map((row) => row.frequency));
-            const singleValues = new Map<string, string>();
-            for (const role of SINGLE_VALUE_ROLES) {
-                const resolvedValue = groupRows.map((row) => row.singleValues.get(role) || "").find((value) => value.length > 0) || "";
-                singleValues.set(role, resolvedValue);
-            }
-            const measurementDetails = new Map<number, string>();
-            for (const colIndex of groupRows[0].measurementDetailValues.keys()) {
-                const resolvedValue = groupRows
-                    .map((row) => row.measurementDetailValues.get(colIndex) || "")
-                    .find((value) => value.length > 0) || "";
-                measurementDetails.set(colIndex, resolvedValue);
-            }
-            const topDetails = new Map<number, string>();
-            for (const colIndex of groupRows[0].topDetailValues.keys()) {
-                const resolvedValue = groupRows
-                    .map((row) => row.topDetailValues.get(colIndex) || "")
-                    .find((value) => value.length > 0) || "";
-                topDetails.set(colIndex, resolvedValue);
-            }
-            const warnings = Array.from(
-                new Set(
-                    groupRows.flatMap((row) => Array.from(row.warningValues.values())).filter((value) => value.length > 0)
-                )
-            );
-            const matrix = new Map<string, string>();
-            let hasAnyValue = false;
-            for (const row of groupRows) {
-                for (const rowDefinition of rowDefinitions) {
-                    const value = rowDefinition.selector(row);
-                    if (value.length === 0) {
-                        continue;
-                    }
-                    hasAnyValue = true;
-                    matrix.set(this.buildRowFrequencyKey(rowDefinition.role, row.frequency), value);
-                }
-            }
-
-            if (hasAnyValue) {
-                const sourceIndex = groupRows[0].sourceIndex;
-                const selectionId = this.host.createSelectionIdBuilder().withTable(table, sourceIndex).createSelectionId();
+            if (measurement.hasAnyValue) {
                 metingViews.push({
                     metingKey: primaryValue,
-                    selectionId,
+                    sourceIndex: measurement.sourceIndex,
                     labelParts,
-                    singleValues,
-                    measurementDetails,
-                    topDetails,
-                    warnings,
-                    frequencies,
-                    matrix
+                    singleValues: measurement.singleValues,
+                    measurementDetails: measurement.measurementDetails,
+                    topDetails: measurement.topDetails,
+                    warnings: Array.from(measurement.warnings),
+                    frequencies: Array.from(measurement.frequencies),
+                    matrix: measurement.matrix
                 });
             }
         }
@@ -2904,8 +3288,7 @@ export class Visual implements IVisual {
         return "";
     }
 
-    private parseRows(table: DataViewTable, idx: RoleIndexes): ParsedRow[] {
-        const output: ParsedRow[] = [];
+    private *parseRows(table: DataViewTable, idx: RoleIndexes): IterableIterator<ParsedRow> {
         const dnTFormatter = this.createMetricValueFormatter(table.columns[idx.dnT]);
         const singleValueFormatters = new Map<string, valueFormatter.IValueFormatter | null>();
         for (const [role, colIndex] of idx.singleValues) {
@@ -2964,7 +3347,7 @@ export class Visual implements IVisual {
                 warningValues.set(colIndex, this.toText(row[colIndex]));
             }
 
-            output.push({
+            yield {
                 sourceIndex,
                 metingValues,
                 frequency,
@@ -2974,9 +3357,8 @@ export class Visual implements IVisual {
                 measurementDetailValues,
                 topDetailValues,
                 warningValues
-            });
+            };
         }
-        return output;
     }
 
     private createMetricValueFormatter(column: DataViewMetadataColumn | undefined): valueFormatter.IValueFormatter | null {

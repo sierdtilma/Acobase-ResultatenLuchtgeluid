@@ -132,6 +132,24 @@ class ReportTitleCardSettings extends FormattingSettingsCard {
     slices: Array<FormattingSettingsSlice> = [this.titleText, this.fontControl, this.color, this.backgroundColor];
 }
 
+class ReportWindowCardSettings extends FormattingSettingsCard {
+    width = new formattingSettings.NumUpDown({
+        name: "reportWindowWidth",
+        displayName: "Breedte venster (px, 0 = automatisch)",
+        value: 0,
+        options: { minValue: { type: powerbi.visuals.ValidatorType.Min, value: 0 } }
+    });
+    height = new formattingSettings.NumUpDown({
+        name: "reportWindowHeight",
+        displayName: "Hoogte venster (px, 0 = automatisch)",
+        value: 0,
+        options: { minValue: { type: powerbi.visuals.ValidatorType.Min, value: 0 } }
+    });
+    name = "reportWindow";
+    displayName = "Venster";
+    slices: Array<FormattingSettingsSlice> = [this.width, this.height];
+}
+
 class ReportSpacingCardSettings extends FormattingSettingsCard {
     rowHeight = new formattingSettings.NumUpDown({
         name: "rowHeight",
@@ -141,7 +159,7 @@ class ReportSpacingCardSettings extends FormattingSettingsCard {
     frequencyColumnWidth = new formattingSettings.NumUpDown({
         name: "frequencyColumnWidth",
         displayName: "Breedte Frequentie-kolom (px)",
-        value: 55
+        value: 45
     });
     measurementColumnWidth = new formattingSettings.NumUpDown({
         name: "measurementColumnWidth",
@@ -167,26 +185,17 @@ class ReportLinesCardSettings extends FormattingSettingsCard {
 }
 
 class WindowLinesCardSettings extends FormattingSettingsCard {
-    reportVisible = new formattingSettings.ToggleSwitch({ name: "reportWindowLineVisible", displayName: "Rapporttabel lijn tonen", value: true });
-    reportColor = new formattingSettings.ColorPicker({ name: "reportWindowLineColor", displayName: "Rapporttabel kleur", value: { value: "#d1d5db" } });
-    reportWidth = new formattingSettings.NumUpDown({ name: "reportWindowLineWidth", displayName: "Rapporttabel dikte (px)", value: 1 });
-    graphVisible = new formattingSettings.ToggleSwitch({ name: "graphWindowLineVisible", displayName: "Grafiek lijn tonen", value: true });
-    graphColor = new formattingSettings.ColorPicker({ name: "graphWindowLineColor", displayName: "Grafiek kleur", value: { value: "#d1d5db" } });
-    graphWidth = new formattingSettings.NumUpDown({ name: "graphWindowLineWidth", displayName: "Grafiek dikte (px)", value: 1 });
-    tableVisible = new formattingSettings.ToggleSwitch({ name: "tableWindowLineVisible", displayName: "Resultatentabel lijn tonen", value: true });
-    tableColor = new formattingSettings.ColorPicker({ name: "tableWindowLineColor", displayName: "Resultatentabel kleur", value: { value: "#d1d5db" } });
-    tableWidth = new formattingSettings.NumUpDown({ name: "tableWindowLineWidth", displayName: "Resultatentabel dikte (px)", value: 1 });
-    sideVisible = new formattingSettings.ToggleSwitch({ name: "sideWindowLineVisible", displayName: "Zijpaneel lijn tonen", value: true });
-    sideColor = new formattingSettings.ColorPicker({ name: "sideWindowLineColor", displayName: "Zijpaneel kleur", value: { value: "#d1d5db" } });
-    sideWidth = new formattingSettings.NumUpDown({ name: "sideWindowLineWidth", displayName: "Zijpaneel dikte (px)", value: 1 });
+    showBorders = new formattingSettings.ToggleSwitch({ name: "reportWindowLineVisible", displayName: "Randen tonen", value: true });
+    color = new formattingSettings.ColorPicker({ name: "reportWindowLineColor", displayName: "Randkleur", value: { value: "#d1d5db" } });
+    width = new formattingSettings.NumUpDown({
+        name: "reportWindowLineWidth",
+        displayName: "Randdikte (px)",
+        value: 1,
+        options: { minValue: { type: powerbi.visuals.ValidatorType.Min, value: 0 } }
+    });
     name = "windowLines";
-    displayName = "Vensterlijnen";
-    slices: Array<FormattingSettingsSlice> = [
-        this.reportVisible, this.reportColor, this.reportWidth,
-        this.graphVisible, this.graphColor, this.graphWidth,
-        this.tableVisible, this.tableColor, this.tableWidth,
-        this.sideVisible, this.sideColor, this.sideWidth
-    ];
+    displayName = "Vensterranden";
+    slices: Array<FormattingSettingsSlice> = [this.showBorders, this.color, this.width];
 }
 
 export class ReportTextStyleSettings {
@@ -200,9 +209,10 @@ export class ReportTextStyleSettings {
     color: formattingSettings.ColorPicker;
     backgroundColor: formattingSettings.ColorPicker;
     decimals?: formattingSettings.NumUpDown;
+    hideWhenAllFalse?: formattingSettings.ToggleSwitch;
     slices: Array<FormattingSettingsSlice>;
 
-    constructor(prefix: string, alignmentValue: string, background: string = "#ffffff", includeDecimals: boolean = false) {
+    constructor(prefix: string, alignmentValue: string, background: string = "#ffffff", includeDecimals: boolean = false, includeBooleanOptions: boolean = false) {
         this.alignment = new formattingSettings.AlignmentGroup({ name: `${prefix}Alignment`, displayName: "Uitlijning", mode: powerbi.visuals.AlignmentGroupMode.Horizonal, value: alignmentValue });
         this.fontFamily = new formattingSettings.FontPicker({ name: `${prefix}FontFamily`, displayName: "Lettertype", value: "Segoe UI" });
         this.fontSize = new formattingSettings.NumUpDown({ name: `${prefix}FontSize`, displayName: "Tekstgrootte", value: 11 });
@@ -217,20 +227,60 @@ export class ReportTextStyleSettings {
             this.decimals = new formattingSettings.NumUpDown({ name: `${prefix}Decimals`, displayName: "Decimalen", value: 1 });
             this.slices.push(this.decimals);
         }
+        if (includeBooleanOptions) {
+            this.hideWhenAllFalse = new formattingSettings.ToggleSwitch({
+                name: `${prefix}HideWhenAllFalse`,
+                displayName: "Verbergen als alles false is",
+                value: false
+            });
+            this.slices.push(this.hideWhenAllFalse);
+        }
     }
 }
 
 class TopWindowColumnStyleSettings extends ReportTextStyleSettings {
     headerBackgroundColor: formattingSettings.ColorPicker;
+    headerAngle: formattingSettings.NumUpDown;
+    headerWrap: formattingSettings.ToggleSwitch;
+    headerWrapWidth: formattingSettings.NumUpDown;
+    headerVerticalAlignment: formattingSettings.ItemDropdown;
 
-    constructor(prefix: string, alignmentValue: string) {
-        super(prefix, alignmentValue);
+    constructor(prefix: string, alignmentValue: string, includeBooleanOptions: boolean = false) {
+        super(prefix, alignmentValue, "#ffffff", false, includeBooleanOptions);
         this.headerBackgroundColor = new formattingSettings.ColorPicker({
             name: `${prefix}HeaderBackgroundColor`,
             displayName: "Achtergrond kolomkop",
             value: { value: "#f3f4f6" }
         });
-        this.slices.push(this.headerBackgroundColor);
+        this.headerAngle = new formattingSettings.NumUpDown({
+            name: `${prefix}HeaderAngle`,
+            displayName: "Draaihoek kolomkop (graden)",
+            value: 0,
+            options: {
+                minValue: { type: powerbi.visuals.ValidatorType.Min, value: 0 },
+                maxValue: { type: powerbi.visuals.ValidatorType.Max, value: 90 }
+            }
+        });
+        this.headerWrap = new formattingSettings.ToggleSwitch({ name: `${prefix}HeaderWrap`, displayName: "Terugloop kolomkop", value: false });
+        this.headerWrapWidth = new formattingSettings.NumUpDown({
+            name: `${prefix}HeaderWrapWidth`,
+            displayName: "Maximale regelbreedte kolomkop (px)",
+            value: 100,
+            options: { minValue: { type: powerbi.visuals.ValidatorType.Min, value: 1 } }
+        });
+        const verticalOptions = [
+            { value: "auto", displayName: "Automatisch" },
+            { value: "top", displayName: "Boven" },
+            { value: "middle", displayName: "Midden" },
+            { value: "bottom", displayName: "Onder" }
+        ];
+        this.headerVerticalAlignment = new formattingSettings.ItemDropdown({
+            name: `${prefix}HeaderVerticalAlignment`,
+            displayName: "Verticale uitlijning kolomkop",
+            items: verticalOptions,
+            value: verticalOptions[0]
+        });
+        this.slices.push(this.headerBackgroundColor, this.headerAngle, this.headerWrap, this.headerWrapWidth, this.headerVerticalAlignment);
     }
 }
 
@@ -238,9 +288,10 @@ class ReportTextCardSettings extends FormattingSettingsCard {
     frequency = new ReportTextStyleSettings("reportFrequency", "left", "#ffffff");
     measurement = new ReportTextStyleSettings("reportMeasurement", "right", "#ffffff");
     decimals = new formattingSettings.NumUpDown({ name: "reportDecimals", displayName: "Decimalen", value: 1 });
+    firstColumnHeader = new formattingSettings.TextInput({ name: "reportFirstColumnHeader", displayName: "Kop eerste kolom", value: "", placeholder: "Frequentie" });
     name = "reportText";
     displayName = "Tekst";
-    slices: Array<FormattingSettingsSlice> = [this.decimals];
+    slices: Array<FormattingSettingsSlice> = [this.decimals, this.firstColumnHeader];
 }
 
 class ReportSummaryCardSettings {
@@ -265,6 +316,7 @@ class TopWindowColumnsCardSettings extends FormattingSettingsCard {
     });
     styles: Record<string, TopWindowColumnStyleSettings> = {};
     detailColumnNames: string[] = [];
+    booleanDetailColumnIndexes = new Set<number>();
     name = "topWindowColumns";
     displayName = "Bovenvenster - Kolommen";
     slices: Array<FormattingSettingsSlice> = [this.selectedColumn];
@@ -272,7 +324,7 @@ class TopWindowColumnsCardSettings extends FormattingSettingsCard {
     constructor() {
         super();
         for (const column of TopWindowColumnsCardSettings.columns) {
-            const style = new TopWindowColumnStyleSettings(`top${column.value.charAt(0).toUpperCase()}${column.value.slice(1)}`, column.value === "measurement" ? "center" : "left");
+            const style = new TopWindowColumnStyleSettings(`top${column.value.charAt(0).toUpperCase()}${column.value.slice(1)}`, column.value === "measurement" ? "center" : "left", column.value.startsWith("detail"));
             this.styles[column.value] = style;
             this.slices.push(...style.slices);
         }
@@ -290,6 +342,10 @@ class TopWindowColumnsCardSettings extends FormattingSettingsCard {
         const selected = String(this.selectedColumn.value.value);
         for (const [key, style] of Object.entries(this.styles)) {
             style.slices.forEach((slice) => slice.visible = key === selected);
+            if (style.hideWhenAllFalse) {
+                style.hideWhenAllFalse.visible = key === selected && this.booleanDetailColumnIndexes.has(Number(key.slice("detail".length)));
+            }
+            style.headerWrapWidth.visible = key === selected && style.headerWrap.value;
         }
     }
 }
@@ -342,7 +398,7 @@ class ReportFormattingCardSettings extends FormattingSettingsCompositeCard {
         value: { value: "frequency", displayName: "Frequentie" }
     });
 
-    constructor(title: ReportTitleCardSettings, spacing: ReportSpacingCardSettings, lines: ReportLinesCardSettings, text: ReportTextCardSettings, summary: ReportSummaryCardSettings, windowLines: WindowLinesCardSettings) {
+    constructor(title: ReportTitleCardSettings, window: ReportWindowCardSettings, spacing: ReportSpacingCardSettings, lines: ReportLinesCardSettings, text: ReportTextCardSettings, summary: ReportSummaryCardSettings) {
         super();
         this.groups = [new formattingSettings.Group({
             name: title.name,
@@ -350,18 +406,27 @@ class ReportFormattingCardSettings extends FormattingSettingsCompositeCard {
             collapsible: true,
             slices: title.slices
         }), new formattingSettings.Group({
+            name: window.name,
+            displayName: window.displayName,
+            collapsible: true,
+            slices: window.slices
+        }), new formattingSettings.Group({
             name: "reportColumn",
             displayName: "Kolom",
             collapsible: true,
             slices: [
                 this.selectedRow,
-                text.decimals,
                 ...text.frequency.slices,
                 ...text.measurement.slices,
                 ...summary.dnTA.slices,
                 ...summary.dnTAKRoom.slices,
                 ...summary.dnTAKArea.slices
             ]
+        }), new formattingSettings.Group({
+            name: text.name,
+            displayName: "Frequentie",
+            collapsible: true,
+            slices: text.slices
         }), new formattingSettings.Group({
             name: spacing.name,
             displayName: spacing.displayName,
@@ -686,6 +751,7 @@ class ExtraDataColumnCardSettings extends FormattingSettingsCard {
     selectedColumn: formattingSettings.ItemDropdown;
     styles: Record<string, ReportTextStyleSettings> = {};
     columnNames: string[] = [];
+    booleanColumnIndexes = new Set<number>();
     includeDecimals: boolean;
 
     constructor(name: string, displayName: string, prefix: string, background: string, includeDecimals: boolean = false) {
@@ -704,7 +770,7 @@ class ExtraDataColumnCardSettings extends FormattingSettingsCard {
             const stylePrefix = column.value === "description"
                 ? prefix
                 : `${prefix}${column.value.charAt(0).toUpperCase()}${column.value.slice(1)}`;
-            const style = new ReportTextStyleSettings(stylePrefix, "left", background, this.includeDecimals);
+            const style = new ReportTextStyleSettings(stylePrefix, "left", background, this.includeDecimals, this.includeDecimals && column.value !== "description");
             this.styles[column.value] = style;
             this.slices.push(...style.slices);
         }
@@ -726,6 +792,13 @@ class ExtraDataColumnCardSettings extends FormattingSettingsCard {
         const selected = String(this.selectedColumn.value.value);
         for (const [key, style] of Object.entries(this.styles)) {
             style.slices.forEach((slice) => slice.visible = key === selected);
+            const isBoolean = this.booleanColumnIndexes.has(Number(key.slice("detail".length)));
+            if (style.hideWhenAllFalse) {
+                style.hideWhenAllFalse.visible = key === selected && isBoolean;
+            }
+            if (style.decimals && isBoolean) {
+                style.decimals.visible = false;
+            }
         }
     }
 }
@@ -774,6 +847,7 @@ export class VisualFormattingSettingsModel extends FormattingSettingsModel {
     tableTitleStyleCard = new TableTitleStyleCardSettings();
     tableSpacingCard = new TableSpacingStyleCardSettings();
     reportTitleCard = new ReportTitleCardSettings();
+    reportWindowCard = new ReportWindowCardSettings();
     reportSpacingCard = new ReportSpacingCardSettings();
     reportLinesCard = new ReportLinesCardSettings();
     windowLinesCard = new WindowLinesCardSettings();
@@ -781,7 +855,7 @@ export class VisualFormattingSettingsModel extends FormattingSettingsModel {
     reportSummaryCard = new ReportSummaryCardSettings();
     topWindowColumnsCard = new TopWindowColumnsCardSettings();
     topWindowLinesCard = new TopWindowLinesCardSettings();
-    reportFormattingCard = new ReportFormattingCardSettings(this.reportTitleCard, this.reportSpacingCard, this.reportLinesCard, this.reportTextCard, this.reportSummaryCard, this.windowLinesCard);
+    reportFormattingCard = new ReportFormattingCardSettings(this.reportTitleCard, this.reportWindowCard, this.reportSpacingCard, this.reportLinesCard, this.reportTextCard, this.reportSummaryCard);
     tableColumnsCard = new TableColumnsStyleCardSettings();
     tableSelectionCard = new TableSelectionStyleCardSettings();
     tableLinesCard = new TableLinesStyleCardSettings();
