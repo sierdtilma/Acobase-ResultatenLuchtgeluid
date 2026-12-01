@@ -21,6 +21,7 @@ import ISelectionManager = powerbi.extensibility.ISelectionManager;
 const SINGLE_VALUE_ROLES = ["dnTA", "dnTAKVerblijfsruimte", "dnTAKVerblijfsgebied"] as const;
 const DATA_UPDATE_FLAG = 1 << 1;
 const DATA_CREATE_OPERATION = 0;
+const DATA_APPEND_OPERATION = 1;
 const GRAPH_FREQUENCIES = [12.5, 16, 20, 25, 31.5, 40, 50, 63, 80, 100, 125, 160, 200, 250, 315, 400, 500, 630, 800, 1000, 1250, 1600, 2000, 2500, 3150, 4000, 5000, 6300, 8000, 10000, 12500, 16000, 20000];
 const FORMATTING_LABEL_KEYS: Record<string, string> = {
     "Algemeen": "Format_General",
@@ -244,11 +245,14 @@ interface RenderCycle {
 }
 
 export class Visual implements IVisual {
-    private static readonly VisualVersion = "1.0.1.207";
+    private static readonly VisualVersion = "1.0.1.213";
     private static readonly DntVisibilityStorageKey = "resultatenluchtgeluid.dntVisibility";
     private static readonly ExtraTableBottomMargin = 2;
     private static readonly PaneGap = 10;
     private static readonly MeasurementsPerPage = 4;
+    private static readonly MinimumViewportWidth = 1300;
+    private static readonly MinimumViewportHeight = 580;
+    private static readonly DebugPreviewRows = 200;
 
     private host: IVisualHost;
     private selectionManager: ISelectionManager;
@@ -273,7 +277,6 @@ export class Visual implements IVisual {
     private paneHeights: Map<string, number> = new Map<string, number>();
     private previousResizablePane: { key: string; defaultHeight: number } | null = null;
     private viewportHeight: number = 0;
-    private viewportWidth: number = 0;
     private initialTableFitPending: boolean = false;
     private measurementDetailColumns: Array<{ colIndex: number; label: string; source: DataViewMetadataColumn }> = [];
     private measurementDescriptionSource: DataViewMetadataColumn | undefined;
@@ -296,6 +299,11 @@ export class Visual implements IVisual {
     private segmentLoadPending: boolean = false;
     private segmentLoadLimitReached: boolean = false;
     private lastSegmentRequestTable: DataViewTable | undefined;
+    private lastSegmentRequestRowCount: number = 0;
+    private receivedSegmentCount: number = 0;
+    private lastDiagnosticTable: DataViewTable | undefined;
+    private lastDiagnosticRowCount: number = 0;
+    private measurementProcessingMs: number | undefined;
     private suppressDataUpdateHandling: boolean = false;
     private cachedMetingTable: DataViewTable | undefined;
     private cachedMetingViews: MetingView[] | undefined;
@@ -375,22 +383,33 @@ export class Visual implements IVisual {
             if (options.operationKind === DATA_CREATE_OPERATION) {
                 this.measurementPageIndex = 0;
                 this.lastSegmentRequestTable = undefined;
+                this.lastSegmentRequestRowCount = 0;
                 this.cachedMetingTable = undefined;
                 this.cachedMetingViews = undefined;
             }
             const dataView = options.dataViews?.[0];
             const table = dataView?.table;
-            if (table && table !== this.cachedMetingTable) {
+            if (options.operationKind !== DATA_APPEND_OPERATION) {
+                this.receivedSegmentCount = table ? 1 : 0;
+            } else if (table && (table !== this.lastDiagnosticTable || table.rows.length !== this.lastDiagnosticRowCount)) {
+                this.receivedSegmentCount += 1;
+            }
+            this.lastDiagnosticTable = table;
+            this.lastDiagnosticRowCount = table?.rows.length ?? 0;
+            if (table) {
                 this.cachedMetingTable = undefined;
                 this.cachedMetingViews = undefined;
                 this.cachedMetingConflict = null;
+                this.measurementProcessingMs = undefined;
             }
             if (!dataView?.metadata?.segment) {
                 this.segmentLoadPending = false;
                 this.segmentLoadLimitReached = false;
                 this.lastSegmentRequestTable = undefined;
-            } else if (table && table !== this.lastSegmentRequestTable) {
+                this.lastSegmentRequestRowCount = 0;
+            } else if (table && (table !== this.lastSegmentRequestTable || table.rows.length !== this.lastSegmentRequestRowCount)) {
                 this.lastSegmentRequestTable = table;
+                this.lastSegmentRequestRowCount = table.rows.length;
                 this.segmentLoadPending = this.host.fetchMoreData(true);
                 this.segmentLoadLimitReached = !this.segmentLoadPending;
             }
@@ -469,9 +488,19 @@ export class Visual implements IVisual {
         this.locale = this.host.locale || "en-US";
         this.applyAccessibilityTheme();
         this.lastUpdateOptions = options;
-        this.viewportHeight = options.viewport.height;
-        this.viewportWidth = options.viewport.width;
-        this.container.classList.toggle("rlg-small-viewport", this.viewportWidth < 600 || this.viewportHeight < 400);
+        this.viewportHeight = Math.max(options.viewport.height, Visual.MinimumViewportHeight);
+        const smallViewport = options.viewport.width < Visual.MinimumViewportWidth
+            || options.viewport.height < Visual.MinimumViewportHeight;
+        this.container.classList.toggle("rlg-small-viewport", smallViewport);
+        if (smallViewport) {
+            this.container.tabIndex = 0;
+            this.container.setAttribute("role", "region");
+            this.container.setAttribute("aria-label", this.localize("UI_ScrollVisual"));
+        } else {
+            this.container.removeAttribute("tabindex");
+            this.container.removeAttribute("role");
+            this.container.removeAttribute("aria-label");
+        }
         this.paneHeights.delete("graph");
         this.measurementDetailColumns = [];
         this.measurementDescriptionSource = undefined;
@@ -526,6 +555,8 @@ export class Visual implements IVisual {
         }
         this.applyStyleSettings();
 
+        const scrollLeft = this.container.scrollLeft;
+        const scrollTop = this.container.scrollTop;
         this.container.replaceChildren();
 
         const workspaceNode = document.createElement("div");
@@ -533,24 +564,28 @@ export class Visual implements IVisual {
 
         const contentNode = document.createElement("div");
         contentNode.className = "rlg-content";
-        if (this.container.classList.contains("rlg-small-viewport")) {
-            contentNode.tabIndex = 0;
-            contentNode.setAttribute("role", "region");
-            contentNode.setAttribute("aria-label", this.localize("UI_ScrollVisual"));
-        }
         this.previousResizablePane = null;
         workspaceNode.appendChild(contentNode);
         if (this.showGraphSettingsPanel) {
             workspaceNode.appendChild(this.renderGraphSettingsPanel());
         }
+        workspaceNode.appendChild(this.renderFooter());
         this.container.appendChild(workspaceNode);
-        this.container.appendChild(this.renderFooter());
+        this.container.scrollLeft = scrollLeft;
+        this.container.scrollTop = scrollTop;
 
         const table = dataView?.table;
         const showDebugTable = this.debugTableVisible;
+        let diagnosticValues: { measurements: HTMLElement; processingTime: HTMLElement } | undefined;
 
         if (showDebugTable && table) {
-            this.appendResizablePane(contentNode, "debug", this.renderDebugCard(table), 220);
+            const debugPane = document.createElement("div");
+            debugPane.className = "rlg-debug-pane";
+            debugPane.appendChild(this.renderDebugCard(table));
+            const diagnostics = this.renderDiagnosticsCard(table);
+            debugPane.appendChild(diagnostics.card);
+            diagnosticValues = diagnostics;
+            this.appendResizablePane(contentNode, "debug", debugPane, 220);
         }
 
         if (!table || !table.columns || table.columns.length === 0 || !table.rows || table.rows.length === 0) {
@@ -604,8 +639,10 @@ export class Visual implements IVisual {
         if (table === this.cachedMetingTable && this.cachedMetingViews) {
             metingResult = { views: this.cachedMetingViews, conflictError: this.cachedMetingConflict };
         } else {
+            const processingStarted = performance.now();
             const rows = this.parseRows(table, roleIndexes);
             metingResult = this.buildMetingViews(table, rows, rowDefinitions, labelColumnDefs, roleIndexes.meting);
+            this.measurementProcessingMs = performance.now() - processingStarted;
             this.cachedMetingTable = table;
             this.cachedMetingViews = metingResult.views;
             this.cachedMetingConflict = metingResult.conflictError;
@@ -616,6 +653,13 @@ export class Visual implements IVisual {
         }
 
         const metingViews = metingResult.views.slice();
+        if (diagnosticValues) {
+            diagnosticValues.measurements.textContent = metingViews.length.toLocaleString(this.locale);
+            if (this.measurementProcessingMs !== undefined) {
+                diagnosticValues.processingTime.textContent = this.localize("UI_DiagnosticMilliseconds")
+                    .replace("{0}", this.measurementProcessingMs.toLocaleString(this.locale, { maximumFractionDigits: 0 }));
+            }
+        }
         if (this.sortLabelIndex !== null) {
             const sortIndex = this.sortLabelIndex;
             const direction = this.sortAscending ? 1 : -1;
@@ -627,13 +671,7 @@ export class Visual implements IVisual {
             return;
         }
 
-        const pageCount = Math.ceil(metingViews.length / Visual.MeasurementsPerPage);
-        this.measurementPageIndex = Math.max(0, Math.min(this.measurementPageIndex, pageCount - 1));
-        this.measurementPageOffset = this.measurementPageIndex * Visual.MeasurementsPerPage;
-        const pageViews = metingViews.slice(
-            this.measurementPageOffset,
-            this.measurementPageOffset + Visual.MeasurementsPerPage
-        );
+        const displayedViews = this.getVisibleMeasurementViews(metingViews);
         const allMeasurementDetailIndexes = [...roleIndexes.topDetails, ...roleIndexes.measurementDetails];
         this.measurementDetailBooleanColumnsWithTrue = new Set(
             allMeasurementDetailIndexes
@@ -653,7 +691,7 @@ export class Visual implements IVisual {
             label: table.columns[colIndex].displayName,
             source: table.columns[colIndex]
         }));
-        this.measurementDetailRows = pageViews.map((view) => ({
+        this.measurementDetailRows = displayedViews.map((view) => ({
             metingKey: view.metingKey,
             description: view.labelParts[0]?.text || view.metingKey,
             values: new Map([...view.measurementDetails, ...view.topDetails])
@@ -684,8 +722,8 @@ export class Visual implements IVisual {
         this.appendResizablePane(
             contentNode,
             "graph",
-            this.renderGraphPaneWithSettings(pageViews, rowDefinitions[dnTIndex]),
-            this.getAvailableGraphPlotHeight(pageViews.length)
+            this.renderGraphPaneWithSettings(displayedViews, rowDefinitions[dnTIndex]),
+            this.getAvailableGraphPlotHeight(displayedViews.length)
         );
         if (this.showDnTOverview) {
             if (dnTIndex >= 0) {
@@ -694,13 +732,13 @@ export class Visual implements IVisual {
                         contentNode,
                         "table",
                         this.renderDnTOverviewCard(
-                            pageViews,
+                            displayedViews,
                             rowDefinitions,
                             dnTIndex,
                             labelColumnDefs,
                             singleValueColumns
                         ),
-                        this.getDefaultTableHeight(pageViews.length)
+                        this.getDefaultTableHeight(displayedViews.length)
                     );
                 } catch (error) {
                     const errorHint = document.createElement("div");
@@ -749,7 +787,21 @@ export class Visual implements IVisual {
         content.appendChild(status);
     }
 
+    private getVisibleMeasurementViews(metingViews: MetingView[]): MetingView[] {
+        if (this.analysisViewActive) {
+            this.measurementPageOffset = 0;
+            return metingViews;
+        }
+        const pageCount = Math.ceil(metingViews.length / Visual.MeasurementsPerPage);
+        this.measurementPageIndex = Math.max(0, Math.min(this.measurementPageIndex, pageCount - 1));
+        this.measurementPageOffset = this.measurementPageIndex * Visual.MeasurementsPerPage;
+        return metingViews.slice(this.measurementPageOffset, this.measurementPageOffset + Visual.MeasurementsPerPage);
+    }
+
     private appendMeasurementPager(content: HTMLElement, measurementCount: number): void {
+        if (this.analysisViewActive) {
+            return;
+        }
         const pageCount = Math.ceil(measurementCount / Visual.MeasurementsPerPage);
         if (pageCount <= 1) {
             return;
@@ -1480,7 +1532,7 @@ export class Visual implements IVisual {
 
         const details = document.createElement("div");
         details.className = "rlg-measurement-details-section";
-        details.style.flex = `0 0 ${(1 - this.graphSettingsSplitRatio) * 100}%`;
+        details.style.flex = "1 1 0";
 
         const detailsTitle = document.createElement("div");
         detailsTitle.className = "rlg-graph-settings-header rlg-window-title";
@@ -2345,6 +2397,9 @@ export class Visual implements IVisual {
         if (key === "graph") {
             return;
         }
+        if (key === "table") {
+            height = this.limitTableHeight(height);
+        }
         this.paneHeights.set(key, height);
         this.applyPanePreview(key, height);
     }
@@ -2370,7 +2425,7 @@ export class Visual implements IVisual {
             return;
         }
 
-        this.paneHeights.set("table", this.getMeasuredTableHeight(table, "tbody > tr.rlg-summary-row"));
+        this.paneHeights.set("table", this.limitTableHeight(this.getMeasuredTableHeight(table, "tbody > tr.rlg-summary-row")));
         this.requestRerender();
     }
 
@@ -2382,11 +2437,14 @@ export class Visual implements IVisual {
         this.initialTableFitPending = true;
         this.scheduleLayout(() => {
             this.initialTableFitPending = false;
-            const table = this.container.querySelector<HTMLTableElement>(".rlg-table-card .rlg-table");
+            const table = this.container.querySelector<HTMLTableElement>(".rlg-results-card .rlg-table");
             if (!table || this.paneHeights.has("table")) {
                 return;
             }
-            this.paneHeights.set("table", this.getMeasuredTableHeight(table, "tbody > tr.rlg-summary-row"));
+            this.paneHeights.set(
+                "table",
+                this.limitTableHeight(this.getMeasuredTableHeight(table, "tbody > tr.rlg-summary-row"))
+            );
             this.requestRerender();
         });
     }
@@ -2420,7 +2478,8 @@ export class Visual implements IVisual {
     }
 
     private getPaneHeight(key: string, defaultHeight: number): number {
-        return this.paneHeights.get(key) ?? defaultHeight;
+        const height = this.paneHeights.get(key) ?? defaultHeight;
+        return key === "table" ? this.limitTableHeight(height) : height;
     }
 
     private getAvailableGraphPlotHeight(measurementCount: number): number {
@@ -2445,7 +2504,17 @@ export class Visual implements IVisual {
         const rowFontSize = Math.max(1, this.formattingSettings.tableColumnsCard.getStyle("frequency").fontSize.value);
         const headerHeight = Math.ceil(rowFontSize * 1.2 + 10);
         const rowHeight = Math.ceil(rowFontSize * 1.2 + 10);
-        return Math.max(120, headerHeight + rowHeight * measurementCount + Visual.ExtraTableBottomMargin);
+        return this.limitTableHeight(
+            Math.max(120, headerHeight + rowHeight * measurementCount + Visual.ExtraTableBottomMargin)
+        );
+    }
+
+    private getMaximumTableHeight(): number {
+        return Math.floor(Math.max(this.viewportHeight || 0, Visual.MinimumViewportHeight) / 2);
+    }
+
+    private limitTableHeight(height: number): number {
+        return Math.min(height, this.getMaximumTableHeight());
     }
 
     private getMinimumPaneHeight(key: string): number {
@@ -2669,6 +2738,9 @@ export class Visual implements IVisual {
         const meta = document.createElement("div");
         meta.className = "rlg-debug-meta";
         meta.textContent = this.localize("UI_ColumnsRows").replace("{0}", String(table.columns.length)).replace("{1}", String(rows.length));
+        if (rows.length > Visual.DebugPreviewRows) {
+            meta.textContent += ` ${this.localize("UI_DebugPreview").replace("{0}", String(Visual.DebugPreviewRows))}`;
+        }
         card.appendChild(meta);
 
         const wrap = document.createElement("div");
@@ -2692,7 +2764,7 @@ export class Visual implements IVisual {
         debugTable.appendChild(thead);
 
         const tbody = document.createElement("tbody");
-        for (const row of rows) {
+        for (const row of rows.slice(0, Visual.DebugPreviewRows)) {
             const tr = document.createElement("tr");
             for (const value of row) {
                 const td = document.createElement("td");
@@ -2708,6 +2780,38 @@ export class Visual implements IVisual {
         return card;
     }
 
+    private renderDiagnosticsCard(table: DataViewTable): {
+        card: HTMLElement; measurements: HTMLElement; processingTime: HTMLElement;
+    } {
+        const card = document.createElement("section");
+        card.className = "rlg-table-card rlg-diagnostics-card";
+        const title = document.createElement("div");
+        title.className = "rlg-table-card-title rlg-window-title";
+        title.textContent = this.localize("UI_Diagnostics");
+        card.appendChild(title);
+
+        const details = document.createElement("dl");
+        details.className = "rlg-diagnostics-details";
+        const addValue = (label: string, value: string): HTMLElement => {
+            const term = document.createElement("dt");
+            term.textContent = label;
+            const result = document.createElement("dd");
+            result.textContent = value;
+            details.appendChild(term);
+            details.appendChild(result);
+            return result;
+        };
+        addValue(this.localize("UI_DiagnosticRows"), table.rows.length.toLocaleString(this.locale));
+        const measurements = addValue(this.localize("UI_DiagnosticMeasurements"), "—");
+        addValue(this.localize("UI_DiagnosticSegments"), this.receivedSegmentCount.toLocaleString(this.locale));
+        const statusKey = this.segmentLoadLimitReached ? "UI_DiagnosticLimit"
+            : this.segmentLoadPending ? "UI_DiagnosticLoading" : "UI_DiagnosticComplete";
+        addValue(this.localize("UI_DiagnosticStatus"), this.localize(statusKey));
+        const processingTime = addValue(this.localize("UI_DiagnosticProcessingTime"), "—");
+        card.appendChild(details);
+        return { card, measurements, processingTime };
+    }
+
     private renderDnTOverviewCard(
         metingViews: MetingView[],
         rowDefinitions: RowDefinition[],
@@ -2720,7 +2824,8 @@ export class Visual implements IVisual {
         const frequencies = this.getFrequenciesInDataOrder(metingViews.flatMap((view) => view.frequencies));
 
         const card = document.createElement("div");
-        card.className = "rlg-table-card";
+        card.className = "rlg-table-card rlg-results-card";
+        card.style.maxHeight = `${this.getMaximumTableHeight()}px`;
 
         const title = document.createElement("div");
         title.className = "rlg-table-card-title rlg-window-title";
@@ -2756,7 +2861,7 @@ export class Visual implements IVisual {
             }
             this.paneHeights.set(
                 "table",
-                this.getMeasuredTableHeight(visibleTable, "tbody > tr")
+                this.limitTableHeight(this.getMeasuredTableHeight(visibleTable, "tbody > tr"))
             );
             this.requestRerender();
         });
@@ -2767,7 +2872,7 @@ export class Visual implements IVisual {
                 return;
             }
             this.expandedMetingKeys.clear();
-            this.paneHeights.set("table", this.getMeasuredTableHeight(visibleTable, "tbody > tr.rlg-summary-row"));
+            this.paneHeights.set("table", this.limitTableHeight(this.getMeasuredTableHeight(visibleTable, "tbody > tr.rlg-summary-row")));
             this.requestRerender();
         });
 
@@ -3039,8 +3144,11 @@ export class Visual implements IVisual {
         wrap: HTMLElement,
         table: HTMLTableElement
     ): void {
-        const fittedHeight = this.getMeasuredTableHeight(table, "tbody > tr");
-        const heightDifference = fittedHeight - this.getTableViewportHeight(wrap);
+        const viewportHeight = this.getTableViewportHeight(wrap);
+        const frameHeight = wrap.parentElement?.getBoundingClientRect().height ?? viewportHeight;
+        const maximumHeight = this.getMaximumTableHeight() - (frameHeight - viewportHeight);
+        const fittedHeight = Math.min(this.getMeasuredTableHeight(table, "tbody > tr"), maximumHeight);
+        const heightDifference = fittedHeight - viewportHeight;
         const canResize = Math.abs(heightDifference) > 1;
         heightButton.hidden = !canResize;
         if (canResize) {

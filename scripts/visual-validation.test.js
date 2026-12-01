@@ -21,6 +21,7 @@ function createHarness({ supportsSideways = true } = {}) {
         require: () => ({}),
         CSS: { supports: () => supportsSideways },
         Error,
+        performance,
         getComputedStyle: (element) => element.computedStyle,
         ResizeObserver: class {
             constructor(callback) {
@@ -47,6 +48,7 @@ function createHarness({ supportsSideways = true } = {}) {
                 listeners: {},
                 addEventListener(name, callback) { this.listeners[name] = callback; },
                 setAttribute(name, value) { this.attributes[name] = value; },
+                removeAttribute(name) { delete this.attributes[name]; },
                 appendChild(child) { this.children.push(child); }
             })
         },
@@ -68,6 +70,7 @@ function createHarness({ supportsSideways = true } = {}) {
     visual.render = () => undefined;
     return {
         visual,
+        sandbox,
         events,
         observers,
         frames,
@@ -130,6 +133,7 @@ test("segmented aggregation requests successive data windows until the host mark
         });
     };
     updateSegment(30000, 0, true);
+    assert.equal(visual.receivedSegmentCount, 1);
     updateSegment(60000, 1, true);
     updateSegment(90000, 1, true);
     updateSegment(100004, 1, false);
@@ -137,6 +141,85 @@ test("segmented aggregation requests successive data windows until the host mark
     assert.deepEqual(requestSizes, [30000, 60000, 90000]);
     assert.equal(visual.segmentLoadPending, false);
     assert.equal(visual.segmentLoadLimitReached, false);
+    assert.equal(visual.receivedSegmentCount, 4);
+    visual.lastUpdateOptions = {
+        type: 2, operationKind: 1, viewport: { width: 800, height: 600 },
+        dataViews: [{ metadata: {}, table: visual.lastDiagnosticTable }]
+    };
+    visual.requestRerender();
+    assert.equal(visual.receivedSegmentCount, 4, "internal rerenders must not count as segments");
+    visual.update(visual.lastUpdateOptions);
+    assert.equal(visual.receivedSegmentCount, 4, "a repeated update for the same table is not a new segment");
+    updateSegment(12, 0, false);
+    assert.equal(visual.receivedSegmentCount, 1, "a new data query resets the segment count");
+});
+
+test("segmented loading continues when Power BI grows the same table object", () => {
+    const { visual } = createHarness();
+    const table = { rows: [] };
+    const requestedSizes = [];
+    visual.host.fetchMoreData = () => {
+        requestedSizes.push(table.rows.length);
+        return true;
+    };
+    const options = {
+        type: 2, operationKind: 0, viewport: { width: 1300, height: 580 },
+        dataViews: [{ metadata: { segment: {} }, table }]
+    };
+    for (const [index, rowCount] of [30000, 59999, 89998, 100800].entries()) {
+        table.rows.length = rowCount;
+        options.operationKind = index === 0 ? 0 : 1;
+        options.dataViews[0].metadata = index === 3 ? {} : { segment: {} };
+        visual.cachedMetingTable = table;
+        visual.cachedMetingViews = [{ metingKey: "stale" }];
+        visual.cachedMetingConflict = "stale";
+        visual.measurementProcessingMs = 123;
+        visual.update(options);
+        assert.equal(requestedSizes.length, Math.min(index + 1, 3), "each growing segment must request its successor");
+        assert.equal(visual.cachedMetingViews, undefined, "new host data must invalidate measurements even for a reused table");
+        assert.equal(visual.cachedMetingConflict, null);
+        assert.equal(visual.measurementProcessingMs, undefined);
+        assert.equal(visual.receivedSegmentCount, index + 1);
+        visual.lastUpdateOptions = options;
+        visual.requestRerender();
+        assert.equal(visual.receivedSegmentCount, index + 1);
+    }
+    assert.deepEqual(requestedSizes, [30000, 59999, 89998]);
+    assert.equal(visual.segmentLoadPending, false);
+    assert.equal(visual.segmentLoadLimitReached, false);
+});
+
+test("diagnostics show the fetch state and limit the raw preview without changing the row count", () => {
+    const { visual } = createHarness();
+    const strings = {
+        UI_ColumnsRows: "Columns: {0}; Rows: {1}",
+        UI_DebugPreview: "Showing the first {0} rows.",
+        UI_DiagnosticLoading: "Loading",
+        UI_DiagnosticLimit: "Incomplete",
+        UI_DiagnosticComplete: "No further segment"
+    };
+    visual.localize = (key) => strings[key] || key;
+    visual.locale = "en-US";
+    visual.paneHeights = new Map();
+    visual.receivedSegmentCount = 4;
+    const table = { columns: [{ displayName: "Measurement" }], rows: Array.from({ length: 100004 }, (_, index) => [index]) };
+    const debug = visual.renderDebugCard(table);
+    assert.equal(debug.children[1].textContent, "Columns: 1; Rows: 100004 Showing the first 200 rows.");
+    assert.equal(debug.children[2].children[0].children[1].children.length, 200);
+    assert.equal(debug.children[2].children[0].children[1].children[199].children[0].textContent, "199");
+    for (const [pending, limited, expected] of [
+        [true, false, "Loading"], [false, true, "Incomplete"], [false, false, "No further segment"]
+    ]) {
+        visual.segmentLoadPending = pending;
+        visual.segmentLoadLimitReached = limited;
+        const diagnostics = visual.renderDiagnosticsCard(table);
+        const values = diagnostics.card.children[1].children;
+        assert.equal(values[1].textContent, "100,004");
+        assert.equal(values[3].textContent, "—");
+        assert.equal(values[5].textContent, "4");
+        assert.equal(values[7].textContent, expected);
+        assert.equal(values[9].textContent, "—");
+    }
 });
 
 test("measurement pager exposes ranges and lets users jump across all pages", () => {
@@ -167,6 +250,218 @@ test("measurement pager exposes ranges and lets users jump across all pages", ()
     pager.children[2].children[0].listeners.change();
     assert.equal(visual.measurementPageIndex, 0);
     assert.equal(rerenderCount, 2);
+});
+
+test("analysis shows all measurements while report paging survives view switches", () => {
+    const { visual, sandbox } = createHarness();
+    delete visual.render;
+    const createElement = sandbox.document.createElement;
+    sandbox.document.createElement = (tagName) => {
+        const element = createElement(tagName);
+        const classes = new Set();
+        element.classList = {
+            toggle: (name, enabled) => enabled ? classes.add(name) : classes.delete(name),
+            contains: (name) => classes.has(name)
+        };
+        element.replaceChildren = () => { element.children = []; };
+        return element;
+    };
+    const settings = createFormattingSettings();
+    const table = {
+        columns: [
+            { displayName: "Meting", roles: { meting: true } },
+            { displayName: "DnT", roles: { dnT: true } }
+        ],
+        rows: [["Meting 1", 42]]
+    };
+    const views = Array.from({ length: 10 }, (_, index) => ({
+        metingKey: `Meting ${index + 1}`,
+        labelParts: [{ text: `Meting ${index + 1}` }],
+        measurementDetails: new Map(),
+        topDetails: new Map()
+    }));
+    const indexes = {
+        meting: [0], dnT: 1, detail: [], measurementDetails: [], topDetails: [],
+        singleValues: new Map(), columnVisibility: -1
+    };
+    let analysis = false;
+    let graphViews;
+    let tableViews;
+    let pager;
+    visual.host.locale = "nl-NL";
+    visual.container = sandbox.document.createElement("div");
+    visual.formattingSettingsService = { populateFormattingSettingsModel: () => settings };
+    visual.paneHeights = new Map();
+    visual.measurementPageIndex = 1;
+    visual.sortLabelIndex = null;
+    visual.showDnTOverview = true;
+    visual.showGraphSettingsPanel = false;
+    visual.cachedMetingTable = table;
+    visual.cachedMetingViews = views;
+    visual.cachedMetingConflict = null;
+    visual.getPersistedVisibility = () => ({ analysisViewActive: analysis, reportViewActive: !analysis });
+    visual.applyAccessibilityTheme = () => {};
+    visual.applyStyleSettings = () => {};
+    visual.localize = (key) => key;
+    visual.renderFooter = () => ({});
+    visual.getRoleIndexes = () => indexes;
+    visual.getVisibleSingleValueRoles = () => new Set();
+    visual.buildMetingLabelColumnDefs = () => [{ colIndex: 0, header: "Meting" }];
+    visual.refreshMeasurementDetailsTable = () => {};
+    visual.appendDataLoadStatus = () => {};
+    visual.renderGraphPaneWithSettings = (items) => { graphViews = items; return {}; };
+    visual.renderDnTOverviewCard = (items) => { tableViews = items; return {}; };
+    visual.appendResizablePane = () => {};
+    visual.getAvailableGraphPlotHeight = () => 100;
+    visual.getDefaultTableHeight = () => 100;
+    visual.scheduleLayout = () => {};
+    visual.fitInitialTableHeight = () => {};
+    const appendPager = visual.appendMeasurementPager.bind(visual);
+    visual.appendMeasurementPager = (content, count) => {
+        appendPager(content, count);
+        pager = content.children.find((child) => child.className === "rlg-measurement-pager");
+    };
+    const options = { viewport: { width: 800, height: 600 }, dataViews: [{ table }] };
+    const assertDisplayed = (expected, offset, hasPager) => {
+        visual.render(options);
+        const names = (items) => Array.from(items, (item) => item.metingKey);
+        assert.deepEqual(names(graphViews), expected);
+        assert.deepEqual(names(tableViews), expected);
+        assert.deepEqual(names(visual.measurementDetailRows), expected);
+        assert.equal(visual.measurementPageOffset, offset);
+        assert.equal(Boolean(pager), hasPager);
+    };
+    const names = views.map((view) => view.metingKey);
+    assertDisplayed(names.slice(4, 8), 4, true);
+    analysis = true;
+    assertDisplayed(names, 0, false);
+    analysis = false;
+    assertDisplayed(names.slice(4, 8), 4, true);
+    visual.measurementPageIndex = 99;
+    assertDisplayed(names.slice(8), 8, true);
+    analysis = true;
+    assertDisplayed(names, 0, false);
+
+    for (const [width, height, small] of [
+        [1300, 580, false], [1299, 580, true], [1300, 579, true], [800, 300, true], [1400, 600, false]
+    ]) {
+        visual.container.scrollLeft = 100;
+        visual.container.scrollTop = 50;
+        visual.render({ ...options, viewport: { width, height } });
+        assert.equal(visual.container.classList.contains("rlg-small-viewport"), small);
+        assert.equal(visual.container.attributes.role, small ? "region" : undefined);
+        assert.equal(visual.viewportHeight, Math.max(height, 580));
+        assert.equal(visual.container.scrollLeft, 100);
+        assert.equal(visual.container.scrollTop, 50);
+    }
+
+    let debugPane;
+    visual.debugTableVisible = true;
+    visual.receivedSegmentCount = 1;
+    visual.measurementProcessingMs = 18;
+    visual.appendResizablePane = (_target, key, pane) => { if (key === "debug") debugPane = pane; };
+    visual.localize = (key) => key === "UI_DiagnosticMilliseconds" ? "{0} ms" : key;
+    visual.render(options);
+    assert.equal(debugPane.children[0].className, "rlg-table-card rlg-debug-card");
+    const diagnostics = debugPane.children[1].children[1].children;
+    assert.equal(diagnostics[1].textContent, "1");
+    assert.equal(diagnostics[3].textContent, "10", "diagnostics count all recognized measurements, not the current report page");
+    assert.equal(diagnostics[9].textContent, "18 ms");
+});
+
+test("results initially stay within half the layout height in both views", () => {
+    const { visual } = createHarness();
+    visual.formattingSettings = createFormattingSettings();
+    visual.viewportHeight = 600;
+    visual.analysisViewActive = true;
+    assert.equal(visual.getDefaultTableHeight(100), 300);
+    assert.ok(visual.getDefaultTableHeight(1) < 300);
+
+    visual.showDnTOverview = true;
+    visual.paneHeights = new Map();
+    visual.container = { querySelector: () => ({}) };
+    visual.scheduleLayout = (callback) => callback();
+    visual.getMeasuredTableHeight = () => 2000;
+    visual.requestRerender = () => {};
+    visual.fitInitialTableHeight();
+    assert.equal(visual.paneHeights.get("table"), 300);
+
+    visual.analysisViewActive = false;
+    assert.equal(visual.getDefaultTableHeight(100), 300);
+});
+
+test("results expansion, fitting, dragging and viewport changes respect the height limit", () => {
+    const { visual, sandbox } = createHarness();
+    const createElement = sandbox.document.createElement;
+    sandbox.document.createElement = (tagName) => ({
+        ...createElement(tagName), dataset: {}, classList: { add() {}, remove() {} }
+    });
+    const listeners = {};
+    sandbox.document.addEventListener = (name, callback) => { listeners[name] = callback; };
+    visual.formattingSettings = createFormattingSettings();
+    visual.viewportHeight = 600;
+    visual.paneHeights = new Map();
+    visual.expandedMetingKeys = new Set(["measurement"]);
+    visual.localize = (key) => key;
+    visual.appendHtmlRichText = (node, text) => { node.textContent = text; };
+    visual.scheduleLayout = () => {};
+    visual.requestRerender = () => {};
+    visual.getMeasuredTableHeight = () => 2000;
+    const previews = [];
+    visual.applyPanePreview = (key, height) => previews.push([key, height]);
+    const card = visual.renderDnTOverviewCard([], [], -1, [], []);
+    assert.equal(card.style.maxHeight, "300px");
+    const wrap = card.children[1];
+    wrap.querySelector = () => ({});
+    card.children[0].children[1].listeners.click();
+    assert.equal(visual.paneHeights.get("table"), 300, "expand button is capped");
+    card.children[0].children[2].listeners.click();
+    assert.equal(visual.paneHeights.get("table"), 300, "closing detail rows cannot grow the pane");
+    assert.equal(visual.expandedMetingKeys.size, 0);
+    const graph = { key: "graph", defaultHeight: 400 };
+    const table = { key: "table", defaultHeight: 200 };
+    const divider = visual.renderPaneDivider(graph, table);
+    divider.nextElementSibling = { querySelector: () => wrap };
+    divider.listeners.dblclick();
+    assert.equal(visual.paneHeights.get("table"), 300, "double-click fitting is capped");
+    visual.paneHeights.set("table", 200);
+    visual.getRenderedPaneHeight = () => 2000;
+    visual.resizePanesByKeyboard(graph, table, -2000);
+    assert.equal(visual.paneHeights.get("table"), 300, "keyboard resize is capped");
+    visual.paneHeights.set("table", 200);
+    divider.listeners.mousedown({ preventDefault() {}, clientY: 0 });
+    listeners.mousemove({ clientY: -2000 });
+    assert.deepEqual(previews.at(-1), ["table", 300], "mouse resize preview is capped");
+    visual.viewportHeight = 800;
+    visual.setResizablePaneHeight("table", 2000);
+    assert.equal(visual.getPaneHeight("table", 120), 400);
+    visual.viewportHeight = 600;
+    assert.equal(visual.getPaneHeight("table", 120), 300, "stored heights are capped after a host resize");
+});
+
+test("results height control stops offering expansion at the maximum frame height", () => {
+    const { visual, sandbox } = createHarness();
+    visual.viewportHeight = 600;
+    visual.localize = (key) => key;
+    let viewportHeight = 160;
+    let contentHeight = 2000;
+    visual.getTableViewportHeight = () => viewportHeight;
+    visual.getMeasuredTableHeight = () => contentHeight;
+    const wrap = { parentElement: { getBoundingClientRect: () => ({ height: viewportHeight + 40 }) } };
+    const table = { querySelector: () => null };
+    const heightButton = sandbox.document.createElement("button");
+    heightButton.classList = { toggle() {} };
+    const collapseButton = {};
+    visual.updateTableHeightControls(heightButton, collapseButton, wrap, table);
+    assert.equal(heightButton.hidden, false);
+    assert.equal(heightButton.title, "UI_ExpandTable");
+    viewportHeight = 260;
+    visual.updateTableHeightControls(heightButton, collapseButton, wrap, table);
+    assert.equal(heightButton.hidden, true, "title and borders count towards the 300px maximum");
+    contentHeight = 80;
+    visual.updateTableHeightControls(heightButton, collapseButton, wrap, table);
+    assert.equal(heightButton.hidden, false);
+    assert.equal(heightButton.title, "UI_CollapseTable");
 });
 
 test("streaming aggregation retains all 100,004 measurements across the 30,000-row boundary", () => {

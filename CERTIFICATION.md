@@ -13,6 +13,28 @@ Wijzig `certification` alleen bij een volgende inzending. Controleer voor indien
 dat alle publicatielinks toegankelijk zijn voor reviewers.
 Deze repository mag maar een visual bevatten.
 
+## Versie 1.0.1.213 voor herindiening
+
+- De inhoud behoudt een minimumlayout van 1300 x 580 pixels en blijft bij een
+  kleinere viewport via buitenste schuifbalken bereikbaar. Measurement details
+  heeft een eigen verticale en horizontale scrollbar.
+- De analyseweergave toont alle ontvangen metingen; alleen de rapportweergave
+  pagineert per vier metingen. Het resultatenvenster blijft inclusief titelbalk
+  binnen de helft van de layouthoogte.
+- Segmentophaling werkt ook wanneer Power BI dezelfde tabel met nieuwe rijen
+  aanvult. De debugoptie toont daarnaast een diagnose met aantallen en
+  ophaalstatus; de ruwe tabel is begrensd op 200 voorbeeldrijen.
+- De gebruiker heeft in Power BI 100.800 ontvangen rijen en 1.260 herkende
+  metingen met status "Geen vervolgsegment" bevestigd. Dit is bewijs voor deze
+  testdataset, niet voor alle prestaties, omgevingen of certificeringseisen.
+- De lokale controles omvatten 52 regressietests, typecontrole, lint,
+  dependency-audit en de Power BI-audit op externe requests.
+
+De voorbeeldrapporten, CSV-data en screenshots worden niet in deze publieke
+broncode opgenomen. Upload voor herindiening het definitieve pakket, het
+bijgewerkte voorbeeldrapport en de listingafbeeldingen afzonderlijk in Partner
+Center. Gebruik de diagnose-screenshot als aanvullende testonderbouwing.
+
 ## Reproduceerbare release
 
 1. `npm ci` installeert de vastgelegde dependencies.
@@ -56,6 +78,10 @@ Twee tijdelijke ontwikkeltool-overrides volgen de projectinfo-visual:
 Gebruik geen `npm audit fix --force`: npm stelt hiervoor een ongeschikte downgrade
 van de Power BI-buildtools voor. Bouw en test opnieuw na dependencywijzigingen.
 
+Voor versie 1.0.1.213 zijn uitsluitend de transitieve ontwikkelafhankelijkheden
+`cross-spawn` (7.1.2) en `webpack-dev-middleware` (7.4.6) bijgewerkt in de
+lockfile om de resterende auditbevindingen te verhelpen.
+
 ## Verplichte praktijktests - nog uit te voeren
 
 Leg per test omgeving, versie, datum en resultaat vast. Gebruik ook de
@@ -78,7 +104,10 @@ Microsoft-sampledataset uit de certificeringsdocumentatie.
   lange labels, uitklappen, mobiele layout en meerdere visualinstanties.
 - [ ] Rapport opslaan, opnieuw openen, wisselen van pagina, lezen/bewerken,
   publiceren naar Service en vastmaken aan dashboard.
-- [ ] Prestaties met veel metingen/frequenties en tot 30.000 aangeleverde rijen;
+- [x] Ophalen van meer dan 100.004 rijen: gebruiker bevestigt 100.800 rijen en
+  1.260 herkende metingen zonder vervolgsegment in Power BI.
+- [ ] Prestaties en interacties met veel metingen/frequenties en meer dan
+  100.004 aangeleverde rijen in alle ondersteunde omgevingen;
   beoordeel ook dat datareductie geen onbedoelde onvolledige resultaten geeft.
 - [ ] Actuele Power BI Desktop en Service, Edge/Chrome/Firefox en embedded app.
 - [ ] In Power BI toetsenbordbediening testen: Tab/Shift+Tab, Enter/Spatie op
@@ -126,9 +155,8 @@ Power BI-enhanced keyboard focus met toetsenbordacties voor sorteren, selecteren
 details en paneelverdelers, plus `en-US`/`nl-NL` resources. Deze codepaden hebben
 regressietests, maar zijn nog niet handmatig gevalideerd in Power BI; voltooi de
 praktijktests hierboven voordat je deze eigenschappen voor de listing claimt.
-Deze wijzigingen staan momenteel alleen lokaal op `main`; de gepubliceerde branch
-`certification` blijft bewust op de vorige release totdat de nieuwe build voor
-indiening is vastgesteld.
+Gebruik de branch `certification` van de definitieve release als broncode voor
+de inzending; publicatie van broncode is nog geen publicatie in AppSource.
 
 ## Partner Center - nog nodig
 

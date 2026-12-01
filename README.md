@@ -31,16 +31,36 @@ kolombreedtes in Power BI blijven behouden.
   selecteren; houd Ctrl ingedrukt om meerdere metingen te selecteren.
 - Gebruik de knop bij een meting om de detailrijen open of dicht te klappen.
 - Sleep de scheidingslijn tussen vensters om hun hoogte aan te passen. Bij een
-  klein visualvenster kun je de inhoud met de schuifbalken bereiken.
+  visual kleiner dan 1300 × 580 pixels behoudt de inhoud deze minimumgrootte
+  en kun je het geheel met de buitenste schuifbalken bereiken. Measurement
+  details heeft afzonderlijke horizontale en verticale schuifbalken wanneer
+  de gegevens niet passen.
 - In het instellingenpaneel naast de grafiek kies je rapport- of analyseweergave
   en het frequentiebereik. Het rapportvenster toont maximaal vier metingen.
+- De witte knop rechtsonder in de marge opent de algemene instellingen.
+  Schakel daar het debug- en diagnosevenster in voor het aantal ontvangen
+  rijen, herkende metingen, ontvangen segmenten en de ophaalstatus. De
+  verwerkingstijd betreft uitsluitend het omzetten en groeperen van de
+  ontvangen rijen tot metingen, niet de Power BI-query of het tekenen van
+  de visual. De debugtabel toont maximaal de eerste 200 ontvangen rijen.
+  De aantallen gelden voor de aan de visual geleverde gegevens na filters en
+  groepering; ze zijn niet noodzakelijk het aantal rijen in de bron.
+  "Geen vervolgsegment" betekent dat Power BI geen volgend segment meldt,
+  niet dat alle brongegevens zonder meer zijn opgehaald.
 
-De visual haalt aanvullende Power BI-datasegmenten op en toont metingen in
-pagina's van vier om de hoeveelheid gelijktijdig weergegeven elementen te
-beperken. Gebruik de vorige/volgende knoppen of het paginanummer om alle
-ontvangen metingen te bekijken. Power BI kan het ophalen bij een geheugengrens
-afwijzen; in dat geval meldt de visual hoeveel rijen zijn ontvangen en dat de
-gegevens onvolledig zijn.
+De visual haalt aanvullende Power BI-datasegmenten op, ook wanneer Power BI
+dezelfde gegevenstabel met nieuwe rijen aanvult. In de analyseweergave
+worden alle ontvangen metingen samen getoond. In de rapportweergave staan
+maximaal vier metingen per pagina; gebruik de vorige/volgende knoppen of het
+paginanummer om andere metingen te bekijken. Het resultatenvenster wordt bij
+automatisch inpassen, uitklappen en slepen maximaal de helft van de
+visualhoogte, inclusief titelbalk en kader. Bij kleinere visuals geldt de
+minimumlayouthoogte van 580 pixels. Meer metingen blijven binnen de tabel
+scrollbaar; de rapporttabel naast de grafiek behoudt zijn eigen afmetingen.
+Power BI kan het ophalen bij een
+geheugengrens afwijzen; in dat geval meldt de visual hoeveel rijen zijn
+ontvangen en dat de gegevens onvolledig zijn. Grote aantallen metingen kunnen
+de analyseweergave vertragen.
 
 ## Opmaak en weergave
 
